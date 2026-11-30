@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 35
+VERSION = 36
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -1092,6 +1092,9 @@ function doPost(e) {
     put("MOQ", d.moq === "" ? "" : (isNaN(Number(d.moq)) ? d.moq : Number(d.moq)));
     put("EXP", d.exp);
     if (upcCol) sh.getRange(row, upcCol).setNumberFormat("@").setValue(String(d.upc));
+    // Every posted row looks the same: Default font, bold, size 10, centered across and in the middle of the cell.
+    sh.getRange(row, 1, 1, width).setFontFamily(null).setFontSize(10).setFontWeight("bold")
+      .setHorizontalAlignment("center").setVerticalAlignment("middle");
     return out({ ok: true, row: row });
   } finally {
     lock.releaseLock();
