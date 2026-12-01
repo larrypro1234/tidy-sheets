@@ -9,7 +9,7 @@ after every run, or the next chat will not know what was already seen.
 Spreadsheets go to paywut/out/ (not committed): products with 200+ units, ready for
 Tidy Sheets (UPC, Title, Unit Price = our cost, Units Available).
 """
-import csv, json, os, random, re, subprocess, sys, time
+import csv, json, os, random, re, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -25,17 +25,36 @@ FIELDS = ["handle", "title", "first_seen", "published_at", "price", "stock", "pa
 TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def get(url, tries=5):
-    """Fetch with curl (goes through the session proxy). Backs off on 403/429/5xx."""
+# PayWut blocks (403) after a few hundred quick page loads and unblocks a few minutes later.
+# On a block, every thread pauses together (cooldown), then pages are loaded a bit slower.
+PACE = {"delay": 1.0, "blocked_until": 0.0, "cooldown": 240}
+LOCK = threading.Lock()
+
+
+def get(url, tries=8):
+    """Fetch with curl (goes through the session proxy). Pauses on 403/429, retries 5xx."""
     for t in range(tries):
+        wait = PACE["blocked_until"] - time.time()
+        if wait > 0:
+            time.sleep(wait)
         r = subprocess.run(["curl", "-s", "-A", "Mozilla/5.0", "-w", "\n%{http_code}", url],
                            capture_output=True, text=True, errors="ignore")
         body, _, code = r.stdout.rpartition("\n")
         if code == "200":
             return body
-        wait = 30 * (t + 1) if code in ("403", "429") else 5 * (t + 1)
-        print(f"  {code} on {url[:90]} - waiting {wait}s", file=sys.stderr)
-        time.sleep(wait)
+        if code == "404":
+            return None
+        if code in ("403", "429"):
+            with LOCK:
+                if PACE["blocked_until"] < time.time():      # first thread to see this block
+                    PACE["blocked_until"] = time.time() + PACE["cooldown"]
+                    PACE["delay"] = min(PACE["delay"] * 1.3, 4.0)
+                    PACE["cooldown"] = min(PACE["cooldown"] + 60, 600)
+                    print(f"  PayWut blocked us ({code}); pausing {PACE['blocked_until'] - time.time():.0f}s, "
+                          f"then {PACE['delay']:.1f}s between pages", file=sys.stderr)
+        else:
+            print(f"  {code} on {url[:120]} - retrying", file=sys.stderr)
+            time.sleep(5 * (t + 1))
     return None
 
 
@@ -92,7 +111,7 @@ def classify(title, desc):
 
 def page_info(p):
     """Real stock + UPC from the product page. No Add to cart and no stock count = sold out."""
-    time.sleep(random.uniform(0.6, 1.4))
+    time.sleep(random.uniform(0.6, 1.4) * PACE["delay"])
     s = get(f"{STORE}/products/{p['handle']}?section_id={SECTION}")
     if s is None:
         return None
@@ -166,13 +185,22 @@ def main():
     if first_run and mode == "new":
         print("No memory yet: saving today's product list as the starting point. Nothing to compare.")
         todo = []
-    results = {}
+    # progress is saved every 50 pages, so a stopped run picks up where it left off (same day)
+    progress = os.path.join(OUT, f"progress-{mode}-{TODAY}.json")
+    results = json.load(open(progress)) if os.path.exists(progress) else {}
+    if results:
+        print(f"Resuming: {len(results)} pages already checked today", file=sys.stderr)
+    todo = [p for p in todo if p["handle"] not in results]
+    os.makedirs(OUT, exist_ok=True)
+    start = time.time()
     with ThreadPoolExecutor(2) as ex:
         for i, (p, info) in enumerate(zip(todo, ex.map(page_info, todo)), 1):
             if info:
                 results[p["handle"]] = info
-            if i % 100 == 0:
-                print(f"  {i}/{len(todo)} pages", file=sys.stderr)
+            if i % 50 == 0 or i == len(todo):
+                json.dump(results, open(progress, "w"))
+                left = (time.time() - start) / i * (len(todo) - i) / 60
+                print(f"  {i}/{len(todo)} pages, about {left:.0f} min left", file=sys.stderr, flush=True)
 
     prev = {h: known[h].get("units", "") if h in known else "" for h in results}
     for p in ps:
