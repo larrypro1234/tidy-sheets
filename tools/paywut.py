@@ -203,6 +203,7 @@ def main():
                 print(f"  {i}/{len(todo)} pages, about {left:.0f} min left", file=sys.stderr, flush=True)
 
     prev = {h: known[h].get("units", "") if h in known else "" for h in results}
+    prev_stock = {h: known[h].get("stock", "") if h in known else "" for h in results}
     for p in ps:
         r = known.setdefault(p["handle"], {"handle": p["handle"], "first_seen": TODAY})
         r.update(title=p["title"], published_at=p["published_at"], price=p["variants"][0]["price"])
@@ -212,6 +213,7 @@ def main():
 
     for h in results:
         known[h]["prev_units"] = prev[h]          # shown in the spreadsheet, not saved
+        known[h]["prev_stock"] = prev_stock[h]
     hits = [known[h] for h in results if int(known[h]["units"]) >= MIN_UNITS]
     label = "Whole Store" if mode == "full" else "New"
     print(f"\nChecked {len(results)} product pages. {len(new)} new listings since last time.")
@@ -221,12 +223,20 @@ def main():
     if mode == "full":
         was = lambda r: int(r["prev_units"]) if r["prev_units"] not in ("", "None") else None
         fresh = [r for r in hits if was(r) is None]
-        up = [r for r in hits if was(r) is not None and int(r["units"]) > was(r)]
-        crossed = [r for r in up if was(r) < MIN_UNITS]
+        stock_was = lambda r: int(r["prev_stock"]) if r["prev_stock"] not in ("", "None") else None
+        # a restock = more listings left than last time; a bigger unit count with the same stock
+        # only means the pack was counted differently (pack rules improved)
+        up = [r for r in hits if stock_was(r) is not None and int(r["stock"]) > stock_was(r)]
+        recount = [r for r in hits if was(r) is not None and was(r) < MIN_UNITS and r not in up]
         print(f"Compared with the last check: {len(fresh)} brand-new listings at {MIN_UNITS}+, "
-              f"{len(up)} restocked (more units than before), {len(crossed)} of those were under {MIN_UNITS} before.")
-        for r in sorted(fresh + crossed, key=lambda r: -int(r["units"]))[:30]:
+              f"{len(up)} restocked (more stock than before).")
+        for r in sorted(fresh + up, key=lambda r: -int(r["units"]))[:30]:
             print(f"  {r['prev_units'] or 'new':>6} -> {int(r['units']):>6}  {r['title'][:70]}")
+        if recount:
+            print(f"{len(recount)} reached {MIN_UNITS}+ only because the pack is now counted as separate items "
+                  "(same stock):")
+            for r in recount:
+                print(f"  {r['prev_units']:>6} -> {int(r['units']):>6}  {r['pack_note']}  {r['title'][:60]}")
     if hits:
         print("File:", write_xlsx(hits, f"PayWut {label} 200+ ({TODAY}).xlsx"))
     small = sorted((known[h] for h in results if int(known[h]["units"]) < MIN_UNITS),
