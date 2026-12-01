@@ -20,7 +20,8 @@ KNOWN = os.path.join(ROOT, "paywut", "known.csv")
 OUT = os.path.join(ROOT, "paywut", "out")
 MIN_UNITS = 200
 FIELDS = ["handle", "title", "first_seen", "published_at", "price", "stock", "pack", "units",
-          "upc", "pack_note", "checked_at"]
+          "upc", "pack_note", "checked_at", "og_stock", "og_units"]
+# og_stock / og_units = the original full scan of Nov 26, 2026 (blank = listed after that; 0 = sold out then)
 TODAY = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
@@ -127,19 +128,21 @@ def write_xlsx(rows, name):
     wb = Workbook()
     ws = wb.active
     ws.title = "200+ units"
-    head = ["UPC", "Title", "Unit Price", "Units Available", "Stock (listings)", "Pack", "Pack note",
-            "Listed", "Link"]
+    head = ["UPC", "Title", "Unit Price", "Units Available", "Units Last Check", "Units Nov 26",
+            "Stock (listings)", "Pack", "Pack note", "Listed", "Link"]
     ws.append(head)
     check = wb.create_sheet("Check pack")
     check.append(head)
     for r in sorted(rows, key=lambda r: -int(r["units"])):
-        line = [r["upc"], r["title"], float(r["price"]), int(r["units"]), int(r["stock"]), int(r["pack"]),
-                r["pack_note"], r["published_at"][:10], f"{STORE}/products/{r['handle']}"]
+        num = lambda v: int(v) if str(v).strip() not in ("", "None") else "new"
+        line = [r["upc"], r["title"], float(r["price"]), int(r["units"]), num(r.get("prev_units", "")),
+                num(r.get("og_units", "")), int(r["stock"]), int(r["pack"]), r["pack_note"],
+                r["published_at"][:10], f"{STORE}/products/{r['handle']}"]
         (check if r["pack_note"].startswith("CHECK") else ws).append(line)
     for sh in (ws, check):
         for c in sh[1]:
             c.font = Font(bold=True)
-        for col, wdt in zip("ABCDEFGHI", (15, 70, 11, 15, 15, 7, 34, 11, 50)):
+        for col, wdt in zip("ABCDEFGHIJK", (15, 70, 11, 15, 16, 13, 15, 7, 34, 11, 50)):
             sh.column_dimensions[col].width = wdt
         for c in sh["A"][1:]:
             c.number_format = "@"
@@ -171,6 +174,7 @@ def main():
             if i % 100 == 0:
                 print(f"  {i}/{len(todo)} pages", file=sys.stderr)
 
+    prev = {h: known[h].get("units", "") if h in known else "" for h in results}
     for p in ps:
         r = known.setdefault(p["handle"], {"handle": p["handle"], "first_seen": TODAY})
         r.update(title=p["title"], published_at=p["published_at"], price=p["variants"][0]["price"])
@@ -178,12 +182,23 @@ def main():
             r.update(results[p["handle"]], checked_at=TODAY)
     save_known(known)
 
+    for h in results:
+        known[h]["prev_units"] = prev[h]          # shown in the spreadsheet, not saved
     hits = [known[h] for h in results if int(known[h]["units"]) >= MIN_UNITS]
     label = "Whole Store" if mode == "full" else "New"
     print(f"\nChecked {len(results)} product pages. {len(new)} new listings since last time.")
     print(f"{len(hits)} with {MIN_UNITS}+ units.")
     for r in sorted(hits, key=lambda r: -int(r["units"]))[:40]:
         print(f"  {int(r['units']):>6}  ${r['price']:>8}  {r['upc'] or 'no UPC':>14}  {r['title'][:70]}")
+    if mode == "full":
+        was = lambda r: int(r["prev_units"]) if r["prev_units"] not in ("", "None") else None
+        fresh = [r for r in hits if was(r) is None]
+        up = [r for r in hits if was(r) is not None and int(r["units"]) > was(r)]
+        crossed = [r for r in up if was(r) < MIN_UNITS]
+        print(f"Compared with the last check: {len(fresh)} brand-new listings at {MIN_UNITS}+, "
+              f"{len(up)} restocked (more units than before), {len(crossed)} of those were under {MIN_UNITS} before.")
+        for r in sorted(fresh + crossed, key=lambda r: -int(r["units"]))[:30]:
+            print(f"  {r['prev_units'] or 'new':>6} -> {int(r['units']):>6}  {r['title'][:70]}")
     if hits:
         print("File:", write_xlsx(hits, f"PayWut {label} 200+ ({TODAY}).xlsx"))
     small = sorted((known[h] for h in results if int(known[h]["units"]) < MIN_UNITS),
