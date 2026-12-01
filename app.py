@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 36
+VERSION = 37
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -1249,6 +1249,18 @@ function unitUpc(raw) {
 }
 // A saved Keepa result that means "not on Amazon": [day], or [day, null] once the unit UPC was tried as well.
 const missing = e => e.length === 1 || !e[1];
+// Rows without a UPC can still be found on Amazon by brand + model number (Keepa product search).
+const alnum = v => String(v == null ? "" : v).toLowerCase().replace(/[^a-z0-9]/g, "");
+function modelOf(r) {
+  if (!cur || cur.mj < 0) return "";
+  const m = String(r.val[cur.mj] == null ? "" : r.val[cur.mj]).split(/[,;/]\s*/)[0].trim();
+  return /\d/.test(m) && alnum(m).length >= 4 ? m : "";
+}
+function modelKey(r) {
+  const m = modelOf(r);
+  return m ? "m:" + alnum(cur.bj >= 0 ? r.val[cur.bj] : "") + "|" + alnum(m) : "";
+}
+const amzKey = r => (cur.upj >= 0 ? normUpc(r.val[cur.upj]) : "") || modelKey(r);
 const normUpc = v => { const d = upcDigits(v).replace(/^0+/, ""); return d.length >= 6 ? d : ""; };
 // Column names compared with underscores and run-together words split, so "UPC_CD", "AV_QTY" and "UPCCodeList" are recognized.
 const cname = c => String(c.name).replace(/_/g, " ").replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2");
@@ -1260,9 +1272,9 @@ function upcColumn(R) {
   return j ?? names.findIndex(nm => /\b(upc|ean|gtin|barcode)\b/i.test(nm));
 }
 function amzOf(r) {
-  if (cur.upj < 0) return undefined;
-  const k = normUpc(r.val[cur.upj]);
-  if (!k) return amz.map.size ? 0 : undefined; // no UPC: can't be matched on Amazon
+  if (cur.upj < 0 && cur.mj < 0) return undefined;
+  const k = amzKey(r);
+  if (!k) return amz.map.size ? 0 : undefined; // no UPC and no model number: can't be matched on Amazon
   const e = amz.map.get(k);
   if (!e) return undefined;
   return missing(e) ? 0 : { via: e.length >= 12 ? e[11] : null, day: e[0], asin: e[1], price: e[2], rank: e[3], title: e[4], ref: e.length >= 7 ? e[5] : null, fba: e.length >= 7 ? e[6] : null, sold: e.length >= 8 ? e[7] : undefined, count: e.length >= 9 ? e[8] : null, drops30: e.length >= 11 ? e[9] : null, drops90: e.length >= 11 ? e[10] : null };
@@ -1434,22 +1446,51 @@ function renderAmzBar() {
   $("#offerSw").checked = offerMode(); $("#offerSw").disabled = cur.cj < 0;
   $("#offerSw").parentElement.title = cur.cj < 0 ? "This file has no prices, so Offer mode is always on" : "Ignore the file's prices and show the most you can pay per unit for 40% ROI";
 }
+// What is saved for one Keepa product: [day, asin, price, rank, title, referral %, FBA fee, best month, listings, drops30, drops90].
+function keepaEntry(p, today) {
+  const st = p.stats || {}, curv = st.current || [];
+  const pos = v => typeof v === "number" && v > 0;
+  const main = [st.buyBoxPrice, curv[0], curv[10]].filter(pos);
+  const price = main.length ? Math.min(...main) : (pos(curv[1]) ? curv[1] : 0);
+  const ref = [p.referralFeePercentage, p.referralFeePercent].find(v => typeof v === "number" && v > 0) ?? null;
+  const fba = p.fbaFees && typeof p.fbaFees.pickAndPackFee === "number" && p.fbaFees.pickAndPackFee >= 0 ? p.fbaFees.pickAndPackFee : null;
+  return [today, p.asin, price, typeof curv[3] === "number" && curv[3] > 0 ? curv[3] : 0, String(p.title || "").slice(0, 200), ref, fba, bestMonth(p), listingCount(p), rankDrops(p, 30), rankDrops(p, 90)];
+}
+// The Amazon listing whose model / part number is this model number, among Keepa search results (null when none really matches).
+function modelMatch(products, model, brand) {
+  const m = alnum(model), b = alnum(brand);
+  // The model number up to its last digit ("AVC010ttBK" -> "avc010"): the letters after it are usually color or region codes.
+  const core = x => (alnum(x).match(/^.*\d/) || [""])[0];
+  const brandOk = p => !b || alnum(p.brand).includes(b) || b.includes(alnum(p.brand)) || alnum(p.title).includes(b);
+  const exact = p => [p.model, p.partNumber].some(x => alnum(x) === m) || (m.length >= 6 && alnum(p.title).includes(m));
+  const close = p => core(m).length >= 5 && [p.model, p.partNumber].some(x => x && core(x) === core(m));
+  const list = (products || []).filter(p => p && p.asin && brandOk(p));
+  const hit = list.find(exact);
+  if (hit) return { p: hit, close: false };
+  const near = list.find(close);
+  return near ? { p: near, close: true } : null;
+}
 async function scan(refreshKept) {
-  if (scanning || !cur || cur.upj < 0) return;
+  if (scanning || !cur || (cur.upj < 0 && cur.mj < 0)) return;
   refreshKept = refreshKept === true;
   if (!(await loadKey())) { $("#keyForm").hidden = false; $("#keyIn").focus(); amzStatus("Paste your Keepa API key once. It's saved on this Mac."); return; }
-  const todo = [], seenK = new Set();
+  const todo = [], seenK = new Set(), byModel = [];
   for (const r of cur.kept) {
     if (bannedBy(r) || isRejected(r)) continue;
-    const raw = upcDigits(r.val[cur.upj]), k = normUpc(raw), unit = unitUpc(raw);
-    if (!k || seenK.has(k)) continue;
+    const raw = cur.upj >= 0 ? upcDigits(r.val[cur.upj]) : "", k = normUpc(raw), unit = unitUpc(raw);
+    if (!k) {   // no UPC: search Amazon by brand + model number, once
+      const mk = modelKey(r);
+      if (mk && !seenK.has(mk) && !refreshKept && !amz.map.has(mk)) { seenK.add(mk); byModel.push({ k: mk, model: modelOf(r), brand: cur.bj >= 0 ? String(r.val[cur.bj] || "").trim() : "" }); }
+      continue;
+    }
+    if (seenK.has(k)) continue;
     seenK.add(k);
     const e = amz.map.get(k);
     // Results never expire; only products never checked (or saved before fees and monthly sales were stored) are fetched,
     // plus case codes found missing before the app tried their unit UPC.
     if (refreshKept ? (e && !missing(e) && !failReason(r)) : (!e || (unit && e.length === 1) || (!missing(e) && e.length < 8))) todo.push({ k, raw, unit });
   }
-  if (!todo.length) { renderAmzBar(); amzStatus(($("#amzStatus").innerHTML) + " · all up to date"); return; }
+  if (!todo.length && !byModel.length) { renderAmzBar(); amzStatus(($("#amzStatus").innerHTML) + " · all up to date"); return; }
   scanning = { stop: false }; renderAmzBar();
   const today = localDay();
   let done = 0, found = 0, tokens = null;
@@ -1481,7 +1522,7 @@ async function scan(refreshKept) {
         const price = main.length ? Math.min(...main) : (pos(curv[1]) ? curv[1] : 0);
         const ref = [p.referralFeePercentage, p.referralFeePercent].find(v => typeof v === "number" && v > 0) ?? null;
         const fba = p.fbaFees && typeof p.fbaFees.pickAndPackFee === "number" && p.fbaFees.pickAndPackFee >= 0 ? p.fbaFees.pickAndPackFee : null;
-        const entry = [today, p.asin, price, typeof curv[3] === "number" && curv[3] > 0 ? curv[3] : 0, String(p.title || "").slice(0, 200), ref, fba, bestMonth(p), listingCount(p), rankDrops(p, 30), rankDrops(p, 90)];
+        const entry = keepaEntry(p, today);
         for (const c of codes) if (!hit.has(c)) hit.set(c, entry);
       }
       if (batch.length === 1 && j.products.length && !hit.size) { const p = j.products[0]; hit.set(batch[0].k, [today, p.asin, 0, 0, String(p.title || "").slice(0, 200), null, null, bestMonth(p), listingCount(p), rankDrops(p, 30), rankDrops(p, 90)]); }
@@ -1493,6 +1534,28 @@ async function scan(refreshKept) {
       done += batch.length; i += BATCH;
       show();
       if ((i / BATCH) % 5 === 0) await saveAmazon();
+    }
+    // Products listed without a UPC: one Keepa search per brand + model number (about 10 tokens each).
+    for (let i = 0; i < byModel.length && !scanning.stop; ) {
+      const b = byModel[i];
+      amzStatus(`Searching Amazon by model number… ${n(i)} of ${n(byModel.length)} · ${n(found)} on Amazon${tokens != null ? ` · ${n(tokens)} tokens left` : ""}`);
+      const term = [b.brand, b.model].filter(Boolean).join(" ");
+      const { status, j } = await keepaGet(`https://api.keepa.com/search?key=${encodeURIComponent(keepaKey)}&domain=1&type=product&stats=1&page=0&term=${encodeURIComponent(term)}`);
+      if (!j) throw { code: "unreadable", detail: "HTTP " + status };
+      if (typeof j.tokensLeft === "number") tokens = j.tokensLeft;
+      if (!Array.isArray(j.products) && !(j.searchInsight || j.asinList)) {
+        const outOfTokens = status === 429 || (typeof j.tokensLeft === "number" && j.tokensLeft <= 0);
+        const detail = (j.error && (j.error.message || j.error.type)) || "HTTP " + status;
+        if (!outOfTokens) throw { code: /key|auth|payment|subscription|access/i.test(detail) || status === 401 || status === 402 ? "badkey" : "keepa", detail };
+        let wait = Math.max(5000, Math.min(j.refillIn || 60000, 15 * 60000));
+        while (wait > 0 && !scanning.stop) { amzStatus(`Out of Keepa tokens. Waiting ${Math.ceil(wait / 1000)}s for a refill… ${n(i)} of ${n(byModel.length)} model searches done`); await sleep(1000); wait -= 1000; }
+        continue;
+      }
+      const mm = modelMatch(j.products, b.model, b.brand);
+      if (mm) { const e = keepaEntry(mm.p, today); e[11] = (mm.close ? "model~:" : "model:") + b.model + " → " + (mm.p.model || mm.p.partNumber || ""); amzPut(b.k, e); found++; }
+      else amzPut(b.k, [today]);
+      i++;
+      if (i % 10 === 0) { show(); await saveAmazon(); }
     }
     await saveAmazon();
     const stopped = scanning.stop;
@@ -1645,6 +1708,9 @@ function compute() {
   const isFlag = j => { const v = R.rows.map(r => r.val[j]).filter(x => x != null && x !== ""); return v.length > 0 && v.every(x => /^(true|false|yes|no|y|n|0|1)$/i.test(String(x).trim())); };
   const expCols = R.cols.map((c, j) => j).filter(j => /\b(exp|expir\w*|exp dt|best ?by|best before|best if used( by)?|bbd|biub|used? by|sell by)\b/i.test(cname(R.cols[j])) && !isFlag(j));
   cur.ej = expCols.find(j => R.cols[j].type === "date") ?? expCols[0] ?? -1;   // "Best By Item" (True/False) is a flag, not the date
+  // A manufacturer model / part number (never the supplier's own SKU) and the brand, for products listed without a UPC.
+  cur.mj = R.cols.findIndex(c => /\b(model|mpn|mfr ?part|part ?(no|number|#))\b/i.test(cname(c)) || /^part ?#$/i.test(String(c.name).trim()));
+  cur.bj = R.cols.findIndex(c => /\b(brand|mfg|manufacturer|mfr|make)\b/i.test(cname(c)) && !/\b(part|model)\b/i.test(cname(c)));
 }
 
 /* ---------- remembering products ---------- */
@@ -1750,7 +1816,7 @@ function show() {
     const a = amzOf(r);
     if (!a) return `<td class="more">${a === undefined ? "not checked" : ""}</td><td></td><td></td><td></td><td></td><td></td><td></td>`;
     const e = econ(r), star = e && e.est ? `<span title="Estimated fees: ${EST_REF_PCT}% + $${(EST_FBA / 100).toFixed(2)}">*</span>` : "";
-    return `<td class="nw"><a href="https://www.amazon.com/dp/${esc(a.asin)}" target="_blank" rel="noopener" title="${esc(a.title)}${a.rank ? " · Sales rank " + n(a.rank) : ""}">${esc(a.asin)}</a>${a.via ? `<span class="sub" title="The supplier's UPC is a case code; Amazon lists the single unit as ${esc(a.via)}">unit UPC ${esc(a.via)}</span>` : ""}</td><td class="n" title="Lowest of buy box, Amazon and FBA offers, checked ${esc(a.day || "")}">${money(a.price)}</td>`
+    return `<td class="nw"><a href="https://www.amazon.com/dp/${esc(a.asin)}" target="_blank" rel="noopener" title="${esc(a.title)}${a.rank ? " · Sales rank " + n(a.rank) : ""}">${esc(a.asin)}</a>${a.via && /^model~?:/.test(String(a.via)) ? `<span class="sub${String(a.via).startsWith("model~") ? " warn" : ""}" title="No UPC in the file: found on Amazon by brand + model number (${esc(String(a.via).replace(/^model~?:/, ""))}). Check it's the same item.">${String(a.via).startsWith("model~") ? "close model match, check" : "matched by model #"}</span>` : a.via ? `<span class="sub" title="The supplier's UPC is a case code; Amazon lists the single unit as ${esc(a.via)}">unit UPC ${esc(a.via)}</span>` : ""}</td><td class="n" title="Lowest of buy box, Amazon and FBA offers, checked ${esc(a.day || "")}">${money(a.price)}</td>`
       + (e && e.offer
         ? `<td class="n" title="Pay at most this per unit to make ${Math.round(MIN_ROI * 100)}% ROI (${usd(e.maxListing)} for the whole Amazon listing)"><b>${usd(e.maxUnit)}</b><span class="sub">per unit</span><button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `listing = ${e.mult} units` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button></td>`
         : `<td class="n">${e && e.cost != null ? usd(e.cost) + `<button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `${e.mult} × ${usd(e.unit)}` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button>` : cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? usd(r.val[cur.cj]) : ""}</td>`)
