@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 37
+VERSION = 38
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -729,7 +729,9 @@ td.d { font-family: var(--font-data); font-size: 12.5px; white-space: nowrap; }
   <div class="amz" id="amz" hidden>
     <b>Amazon check</b>
     <button class="btn sm" id="scanBtn" type="button">Scan on Keepa</button>
-    <label class="offer-sw" for="offerSw" title="Ignore the file's prices and show the most you can pay per unit for 40% ROI"><input type="checkbox" id="offerSw"> Offer mode</label>
+    <label class="offer-sw" for="offerSw" title="Ignore the file's prices and show the most you can pay per unit for your ROI target"><input type="checkbox" id="offerSw"> Offer mode</label>
+    <label class="offer-sw" for="offerRoi" title="The ROI to aim for when Offer mode works out the most you can pay">at <input type="number" id="offerRoi" min="0" max="1000" step="5" style="width:58px"> % ROI</label>
+    <label class="offer-sw" for="takeAllSw" title="The supplier sells the whole lot: check every line on Amazon (no 300-unit minimum) and add up the most you can pay for all of it"><input type="checkbox" id="takeAllSw"> Take-all lot</label>
     <button class="btn sm ghost" id="refreshBtn" type="button" hidden title="Check today's Amazon price again for the products in Kept">Refresh prices</button>
     <button class="btn sm ghost" id="stopBtn" type="button" hidden>Stop</button>
     <span id="amzStatus" class="status" role="status"></span>
@@ -1327,9 +1329,14 @@ function packMult(r, a) {
 }
 // Offer mode: the supplier wants you to name a price, so instead of ROI on their cost the app shows the most you can pay
 // per unit and still make MIN_ROI. On by itself for files with no price column, or with the Offer mode switch.
-let offerToggle = false;
-try { offerToggle = localStorage.getItem("tidyOfferMode") === "1"; } catch (e) { /* off */ }
-const offerMode = () => !!cur && (cur.cj < 0 || offerToggle);
+let offerToggle = false, offerRoi = MIN_ROI, takeAll = false;
+try {
+  offerToggle = localStorage.getItem("tidyOfferMode") === "1";
+  const v = parseFloat(localStorage.getItem("tidyOfferRoi")); if (v >= 0) offerRoi = v;
+  takeAll = localStorage.getItem("tidyTakeAll") === "1";
+} catch (e) { /* defaults */ }
+// Take-all lot: the supplier sells everything together, so every line counts (no 300-unit minimum) and Offer mode is on.
+const offerMode = () => !!cur && (cur.cj < 0 || offerToggle || takeAll);
 function econ(r) {
   const a = amzOf(r);
   if (!a || !a.price) return null;
@@ -1338,8 +1345,8 @@ function econ(r) {
   const fba = typeof a.fba === "number" && a.fba >= 0 ? a.fba / 100 : EST_FBA / 100;
   const fees = price * refPct / 100 + fba, est = !(typeof a.ref === "number" && a.ref > 0 && typeof a.fba === "number" && a.fba >= 0);
   if (offerMode()) {
-    const maxListing = (price - fees) / (1 + MIN_ROI);
-    return { offer: true, price, mult, fees, est, maxListing, maxUnit: maxListing / mult, cost: maxListing, profit: price - fees - maxListing, roi: MIN_ROI };
+    const maxListing = (price - fees) / (1 + offerRoi);
+    return { offer: true, price, mult, fees, est, maxListing, maxUnit: maxListing / mult, cost: maxListing, profit: price - fees - maxListing, roi: offerRoi };
   }
   const unit = cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? r.val[cur.cj] : null, cost = unit == null ? null : unit * mult;
   const profit = cost == null ? null : price - fees - cost;
@@ -1440,11 +1447,32 @@ function renderAmzBar() {
   amzStatus(checked
     ? `${n(checked)} of ${n(rows.length)} checked · ${n(on)} on Amazon · <b class="ok">${n(pass)} pass: $${(MIN_AMZ_PRICE / 100).toFixed(2)}+, ${offerMode() ? "" : Math.round(MIN_ROI * 100) + "%+ ROI, "}rank under ${n(MAX_RANK)}, ${MIN_SOLD}+ sold in a month</b>`
       + (noFees ? ` · press Scan to get fees and monthly sales for ${n(noFees)} products checked before` : "")
-      + (offerMode() ? ` · <b>Offer mode:</b> Max offer = the most to pay per unit for ${Math.round(MIN_ROI * 100)}% ROI` + (cur.cj < 0 ? " (this file has no prices)" : "") : "")
+      + (offerMode() ? ` · <b>Offer mode:</b> Max offer = the most to pay per unit for ${Math.round(offerRoi * 100)}% ROI` + (cur.cj < 0 ? " (this file has no prices)" : "") : "")
+      + (takeAll ? takeAllLine(rows) : "")
     : `Checks each kept product's UPC on Keepa and keeps only the ones on Amazon at ${Math.round(MIN_ROI * 100)}%+ ROI.`);
   $("#keyChange").hidden = !keepaKey;
-  $("#offerSw").checked = offerMode(); $("#offerSw").disabled = cur.cj < 0;
-  $("#offerSw").parentElement.title = cur.cj < 0 ? "This file has no prices, so Offer mode is always on" : "Ignore the file's prices and show the most you can pay per unit for 40% ROI";
+  $("#offerSw").checked = offerMode(); $("#offerSw").disabled = cur.cj < 0 || takeAll;
+  $("#offerSw").parentElement.title = cur.cj < 0 ? "This file has no prices, so Offer mode is always on" : takeAll ? "Take-all lot is on, so Offer mode is on" : `Ignore the file's prices and show the most you can pay per unit for ${Math.round(offerRoi * 100)}% ROI`;
+  $("#offerRoi").value = Math.round(offerRoi * 100);
+  $("#takeAllSw").checked = takeAll;
+}
+// The whole lot's offer: every line's units x the most to pay per unit at the ROI target. Lines not on Amazon, or with
+// no room for profit, count as $0. Also shown: the part made of products that pass the price, rank and sales checks.
+function takeAllLine(rows) {
+  const money = v => "$" + Math.round(v).toLocaleString("en-US");
+  let total = 0, passTotal = 0, units = 0, valued = 0, zero = 0, unchecked = 0;
+  for (const r of rows) {
+    const q = cur.units(r) || 0, a = amzOf(r);
+    units += q;
+    if (a === undefined) { unchecked++; continue; }
+    const e = a && a.asin ? econ(r) : null;
+    if (e && e.offer && e.maxUnit > 0) { total += q * e.maxUnit; valued++; if (!failReason(r)) passTotal += q * e.maxUnit; }
+    else zero++;
+  }
+  return `<br><b class="ok">Take-all offer at ${Math.round(offerRoi * 100)}% ROI: ${money(total)}</b> for the whole lot (${n(units)} units) · ${n(valued)} products priced`
+    + (zero ? ` · ${n(zero)} count as $0 (not on Amazon or no profit)` : "")
+    + (unchecked ? ` · <b>${n(unchecked)} not checked yet, press Scan</b>` : "")
+    + ` · only products that pass the price, rank and sales checks: ${money(passTotal)}`;
 }
 // What is saved for one Keepa product: [day, asin, price, rank, title, referral %, FBA fee, best month, listings, drops30, drops90].
 function keepaEntry(p, today) {
@@ -1700,7 +1728,8 @@ function compute() {
   const merged = mergeSameUpc(R, upj, units, cj);
   const all = sortRows(R);
   const low = r => !(units(r) >= MIN_QTY);
-  cur = { R, qj, pj, units, merged, families, kept: qj < 0 ? all : all.filter(r => !low(r)), rejected: qj < 0 ? [] : all.filter(low) };
+  const everything = qj < 0 || takeAll;   // a take-all lot keeps every line, whatever its quantity
+  cur = { R, qj, pj, units, merged, families, kept: everything ? all : all.filter(r => !low(r)), rejected: everything ? [] : all.filter(low) };
   cur.idj = idColumn(R);
   cur.upj = upj;
   cur.cj = cj;
@@ -1818,7 +1847,7 @@ function show() {
     const e = econ(r), star = e && e.est ? `<span title="Estimated fees: ${EST_REF_PCT}% + $${(EST_FBA / 100).toFixed(2)}">*</span>` : "";
     return `<td class="nw"><a href="https://www.amazon.com/dp/${esc(a.asin)}" target="_blank" rel="noopener" title="${esc(a.title)}${a.rank ? " · Sales rank " + n(a.rank) : ""}">${esc(a.asin)}</a>${a.via && /^model~?:/.test(String(a.via)) ? `<span class="sub${String(a.via).startsWith("model~") ? " warn" : ""}" title="No UPC in the file: found on Amazon by brand + model number (${esc(String(a.via).replace(/^model~?:/, ""))}). Check it's the same item.">${String(a.via).startsWith("model~") ? "close model match, check" : "matched by model #"}</span>` : a.via ? `<span class="sub" title="The supplier's UPC is a case code; Amazon lists the single unit as ${esc(a.via)}">unit UPC ${esc(a.via)}</span>` : ""}</td><td class="n" title="Lowest of buy box, Amazon and FBA offers, checked ${esc(a.day || "")}">${money(a.price)}</td>`
       + (e && e.offer
-        ? `<td class="n" title="Pay at most this per unit to make ${Math.round(MIN_ROI * 100)}% ROI (${usd(e.maxListing)} for the whole Amazon listing)"><b>${usd(e.maxUnit)}</b><span class="sub">per unit</span><button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `listing = ${e.mult} units` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button></td>`
+        ? `<td class="n" title="Pay at most this per unit to make ${Math.round(offerRoi * 100)}% ROI (${usd(e.maxListing)} for the whole Amazon listing)"><b>${usd(e.maxUnit)}</b><span class="sub">per unit</span><button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `listing = ${e.mult} units` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button></td>`
         : `<td class="n">${e && e.cost != null ? usd(e.cost) + `<button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `${e.mult} × ${usd(e.unit)}` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button>` : cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? usd(r.val[cur.cj]) : ""}</td>`)
       + `<td class="n"${e ? ` title="Amazon fees ${usd(e.fees)}${e.est ? " (estimated)" : ""}"` : ""}>${e ? usd(e.profit) + star : ""}</td>`
       + `<td class="n"><b class="${e && e.roi != null && e.roi >= MIN_ROI ? "ok" : "rej"}">${e && e.roi != null ? Math.round(e.roi * 100) + "%" : ""}</b>${e && !e.offer && e.roi >= 3 ? `<span class="sub warn" title="ROI this high is usually a pack-size mix-up. Check the Amazon listing and fix the count under Our cost.">check pack</span>` : ""}</td><td class="d" title="${a.rank ? "Sales rank " + n(a.rank) : "No sales rank"}">${cur.ej >= 0 && r.val[cur.ej] != null ? esc(fmt(r.val[cur.ej], R.cols[cur.ej])) : ""}</td>${(() => {
@@ -2322,6 +2351,18 @@ $("#chips").addEventListener("click", e => {
   if (cur) show();
 });
 $("#scanBtn").addEventListener("click", () => scan(false));
+$("#offerRoi").addEventListener("change", e => {
+  const v = parseFloat(e.target.value);
+  if (!(v >= 0)) { e.target.value = Math.round(offerRoi * 100); return; }
+  offerRoi = v / 100;
+  try { localStorage.setItem("tidyOfferRoi", String(offerRoi)); } catch (err) { /* this visit only */ }
+  if (cur) show();
+});
+$("#takeAllSw").addEventListener("change", e => {
+  takeAll = e.target.checked;
+  try { localStorage.setItem("tidyTakeAll", takeAll ? "1" : "0"); } catch (err) { /* this visit only */ }
+  if (cur) { compute(); show(); }
+});
 $("#offerSw").addEventListener("change", e => {
   offerToggle = e.target.checked;
   try { localStorage.setItem("tidyOfferMode", offerToggle ? "1" : "0"); } catch (err) { /* this visit only */ }
