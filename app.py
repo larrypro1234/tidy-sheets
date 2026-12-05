@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 39
+VERSION = 40
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -93,6 +93,22 @@ def offers_move(b):
         n = con.execute("UPDATE offers SET vendor = ?, vendor_name = ? WHERE file = ? AND day = ?",
                         (b["vendor"], b.get("vendor_name"), b.get("file") or "", b["day"])).rowcount
     return n
+
+
+def offers_recent(days):
+    """The latest offer of each product from each company in the last `days` days (for Price watch)."""
+    cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - max(1, int(days)) * 86400))
+    with DB_LOCK, db() as con:
+        rows = con.execute("SELECT upc, upc_raw, vendor, vendor_name, day, file, cost, qty, item, description FROM offers "
+                           "WHERE day >= ? ORDER BY day DESC", (cutoff,)).fetchall()
+    keys = ["upc", "upc_raw", "vendor", "vendor_name", "day", "file", "cost", "qty", "item", "description"]
+    seen, out = set(), []
+    for r in rows:
+        if (r[2], r[0]) in seen:
+            continue
+        seen.add((r[2], r[0]))
+        out.append(dict(zip(keys, r)))
+    return out
 
 
 def offers_find(q):
@@ -435,6 +451,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(json.dumps({"docs": collection(q.get("path", ""))}))
         elif url.path == "/api/offers":
             self.send(json.dumps({"rows": offers_find(q.get("q", ""))}))
+        elif url.path == "/api/offers/recent":
+            self.send(json.dumps({"rows": offers_recent(q.get("days", "60"))}))
         elif url.path == "/api/downloads":
             self.send(json.dumps(recent_downloads()))
         elif url.path == "/api/download":
@@ -674,6 +692,7 @@ td.d { font-family: var(--font-data); font-size: 12.5px; white-space: nowrap; }
       <form id="newVendor" hidden><input id="newName" placeholder="Company name" aria-label="Company name" autocomplete="off"><button class="btn sm" id="newSave" type="submit">Save company</button><button class="btn sm ghost" id="newCancel" type="button">Cancel</button></form>
     </div>
     <button class="btn ghost sm" id="histBtn" type="button" aria-expanded="false">History</button>
+    <button class="btn ghost sm" id="watchBtn" type="button" aria-expanded="false" title="Re-check products that didn't pass and see which ones make money now">Price watch</button>
     <button class="btn ghost sm" id="quit" type="button">Quit app</button>
     <label class="btn" for="file" id="topBtn" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6M4 20h16"/></svg>
@@ -717,6 +736,15 @@ td.d { font-family: var(--font-data); font-size: 12.5px; white-space: nowrap; }
       <button class="btn sm ghost" id="histClose" type="button">Close</button>
     </form>
     <div id="histOut"><p class="note">Every product in every file you upload is recorded here: which company offered it, when, our cost and qty.</p></div>
+  </section>
+  <section class="hist" id="watchPanel" hidden>
+    <form id="watchForm">
+      <label for="watchDays">Price watch: re-check products that didn't pass, offered in the last</label>
+      <input id="watchDays" type="number" min="1" max="365" value="60" style="width:70px"> days
+      <button class="btn sm" type="submit" id="watchGo">Check now</button>
+      <button class="btn sm ghost" id="watchClose" type="button">Close</button>
+    </form>
+    <div id="watchOut"><p class="note">Looks at every company's offers (from History), finds the products whose Amazon price was too low or ROI too short, checks them again on Keepa and lists the ones that pass now. Products you rejected by hand or banned are skipped. About 1 Keepa token per product.</p></div>
   </section>
   <div id="busy" role="status" hidden></div>
   <input type="file" id="file" accept=".xlsx,.xlsm,.xls,.ods,.csv,.tsv,.txt,.numbers,.pdf" hidden>
@@ -1243,7 +1271,8 @@ function renderBans() {
 /* ---------- Amazon check via Keepa ---------- */
 // Results are cached per company in vendors/<key>/amazon/<n> {codes: {upc: [day] | [day, asin, priceCents, rank, title]}}.
 const MIN_ROI = 0.40, MIN_AMZ_PRICE = 699, MAX_RANK = 350000, MIN_SOLD = 50, EST_REF_PCT = 15, EST_FBA = 350; // ROI and price floors; fallback fees in % and cents
-const AMZ_CHUNK = 1500, BATCH = 20;
+const AMZ_CHUNK = 1500, BATCH = 20, STALE_DAYS = 7;   // Amazon results older than this are checked again on Scan
+const ageDays = d => { const t = Date.parse(d); return isNaN(t) ? 0 : Math.floor((Date.parse(localDay()) - t) / 86400000); };
 let amz = { chunks: [], where: new Map(), map: new Map(), dirty: new Set() }, keepaKey = null, keyLoaded = false, scanning = null;
 // The UPC in a cell: its run of digits (11 digits get back their lost leading zero).
 // Several UPCs with a count after each, like "022000279774(18)", are a mixed floor display: no single UPC.
@@ -1295,7 +1324,7 @@ function amzOf(r) {
   if (!k) return amz.map.size ? 0 : undefined; // no UPC and no model number: can't be matched on Amazon
   const e = amz.map.get(k);
   if (!e) return undefined;
-  return missing(e) ? 0 : { via: e.length >= 12 ? e[11] : null, day: e[0], asin: e[1], price: e[2], rank: e[3], title: e[4], ref: e.length >= 7 ? e[5] : null, fba: e.length >= 7 ? e[6] : null, sold: e.length >= 8 ? e[7] : undefined, count: e.length >= 9 ? e[8] : null, drops30: e.length >= 11 ? e[9] : null, drops90: e.length >= 11 ? e[10] : null };
+  return missing(e) ? 0 : { via: e.length >= 12 ? e[11] : null, day: e[0], asin: e[1], price: e[2], rank: e[3], title: e[4], ref: e.length >= 7 ? e[5] : null, fba: e.length >= 7 ? e[6] : null, sold: e.length >= 8 ? e[7] : undefined, count: e.length >= 9 ? e[8] : null, drops30: e.length >= 11 ? e[9] : null, drops90: e.length >= 11 ? e[10] : null, was: e.length >= 13 ? e[12] : null };
 }
 // Your cost per unit: "Low Sell" first, then other cost-like columns (never retail or comparison prices).
 function costColumn(R) {
@@ -1530,14 +1559,17 @@ async function scan(refreshKept) {
     if (seenK.has(k)) continue;
     seenK.add(k);
     const e = amz.map.get(k);
-    // Results never expire; only products never checked (or saved before fees and monthly sales were stored) are fetched,
-    // plus case codes found missing before the app tried their unit UPC.
-    if (refreshKept ? (e && !missing(e) && !failReason(r)) : (!e || (unit && e.length === 1) || (!missing(e) && e.length < 8))) todo.push({ k, raw, unit });
+    // Fetched: products never checked (or saved before fees and monthly sales were stored), case codes found missing before
+    // the app tried their unit UPC, and results older than STALE_DAYS (prices move: one that didn't pass may pass now).
+    const stale = !!e && !refreshKept && ageDays(e[0]) >= STALE_DAYS;
+    if (refreshKept ? (e && !missing(e) && !failReason(r)) : (!e || (unit && e.length === 1) || (!missing(e) && e.length < 8) || stale))
+      todo.push({ k, raw, unit, r, before: e ? { price: missing(e) ? 0 : e[2], fail: missing(e) || !!failReason(r) } : null });
   }
   if (!todo.length && !byModel.length) { renderAmzBar(); amzStatus(($("#amzStatus").innerHTML) + " · all up to date"); return; }
   scanning = { stop: false }; renderAmzBar();
   const today = localDay();
-  let done = 0, found = 0, tokens = null;
+  let done = 0, found = 0, tokens = null, revived = 0;
+  const rechecked = todo.filter(t => t.before).length;
   try {
     for (let i = 0; i < todo.length && !scanning.stop; ) {
       const batch = todo.slice(i, i + BATCH);
@@ -1574,6 +1606,11 @@ async function scan(refreshKept) {
         const u = !hit.get(b.k) && b.unit ? hit.get(normUpc(b.unit)) : null;   // the case code isn't on Amazon, but its unit UPC is
         const e = hit.get(b.k) || (u ? [...u.slice(0, 11), b.unit] : null);
         amzPut(b.k, e || (b.unit ? [today, null] : [today])); if (e) found++;
+        // Didn't pass (or wasn't on Amazon) before, passes now: keep the old price so the row can say "price went up".
+        if (e && b.before && b.before.fail && b.r && !failReason(b.r)) {
+          const x = amz.map.get(b.k).slice(); while (x.length < 12) x.push(null);
+          x[12] = b.before.price || -1; amzPut(b.k, x); revived++;
+        }
       }
       done += batch.length; i += BATCH;
       show();
@@ -1604,6 +1641,7 @@ async function scan(refreshKept) {
     await saveAmazon();
     const stopped = scanning.stop;
     scanning = null; renderAmzBar(); show();
+    if (rechecked) amzStatus($("#amzStatus").innerHTML + ` · ${n(rechecked)} re-checked (data over ${STALE_DAYS} days old)` + (revived ? ` · <b class="ok">${n(revived)} pass now</b> (tagged “price went up”)` : ""));
     if (stopped) amzStatus($("#amzStatus").innerHTML + " · stopped");
   } catch (e) {
     scanning = null;
@@ -1871,7 +1909,7 @@ function show() {
     const a = amzOf(r);
     if (!a) return `<td class="more">${a === undefined ? "not checked" : ""}</td><td></td><td></td><td></td><td></td><td></td><td></td>`;
     const e = econ(r), star = e && e.est ? `<span title="Estimated fees: ${EST_REF_PCT}% + $${(EST_FBA / 100).toFixed(2)}">*</span>` : "";
-    return `<td class="nw"><a href="https://www.amazon.com/dp/${esc(a.asin)}" target="_blank" rel="noopener" title="${esc(a.title)}${a.rank ? " · Sales rank " + n(a.rank) : ""}">${esc(a.asin)}</a>${a.via && /^model~?:/.test(String(a.via)) ? `<span class="sub${String(a.via).startsWith("model~") ? " warn" : ""}" title="No UPC in the file: found on Amazon by brand + model number (${esc(String(a.via).replace(/^model~?:/, ""))}). Check it's the same item.">${String(a.via).startsWith("model~") ? "close model match, check" : "matched by model #"}</span>` : a.via ? `<span class="sub" title="The supplier's UPC is a case code; Amazon lists the single unit as ${esc(a.via)}">unit UPC ${esc(a.via)}</span>` : ""}</td><td class="n" title="Lowest of buy box, Amazon and FBA offers, checked ${esc(a.day || "")}">${money(a.price)}</td>`
+    return `<td class="nw"><a href="https://www.amazon.com/dp/${esc(a.asin)}" target="_blank" rel="noopener" title="${esc(a.title)}${a.rank ? " · Sales rank " + n(a.rank) : ""}">${esc(a.asin)}</a>${a.was ? `<span class="sub ok" title="Didn't pass at the last check; passes now">${a.was > 0 ? "price went up (was $" + (a.was / 100).toFixed(2) + ")" : "now on Amazon"}</span>` : ""}${a.via && /^model~?:/.test(String(a.via)) ? `<span class="sub${String(a.via).startsWith("model~") ? " warn" : ""}" title="No UPC in the file: found on Amazon by brand + model number (${esc(String(a.via).replace(/^model~?:/, ""))}). Check it's the same item.">${String(a.via).startsWith("model~") ? "close model match, check" : "matched by model #"}</span>` : a.via ? `<span class="sub" title="The supplier's UPC is a case code; Amazon lists the single unit as ${esc(a.via)}">unit UPC ${esc(a.via)}</span>` : ""}</td><td class="n" title="Lowest of buy box, Amazon and FBA offers, checked ${esc(a.day || "")}">${money(a.price)}</td>`
       + (e && e.offer
         ? `<td class="n" title="Pay at most this per unit to make ${Math.round(offerRoi * 100)}% ROI (${usd(e.maxListing)} for the whole Amazon listing)"><b>${usd(e.maxUnit)}</b><span class="sub">per unit</span><button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `listing = ${e.mult} units` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button></td>`
         : `<td class="n">${e && e.cost != null ? usd(e.cost) + `<button class="sub packbtn" type="button" data-pack="${esc(a.asin)}" data-mult="${e.mult}" title="Units of this item in one Amazon listing. Click to correct it.">${e.mult > 1 ? `${e.mult} × ${usd(e.unit)}` : "×1"}${packOverrides[a.asin] ? " ✎" : ""}</button>` : cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? usd(r.val[cur.cj]) : ""}</td>`)
@@ -2258,6 +2296,91 @@ document.addEventListener("click", async e => {
     searchHistory();
   });
 });
+/* ---------- price watch ---------- */
+// The same checks as a scan (price, rank, sales, ROI at your cost), for a saved Keepa result and a cost per unit.
+function watchCheck(e, cost) {
+  const a = { price: e[2], rank: e[3], title: e[4], ref: e[5], fba: e[6], sold: e.length >= 8 ? e[7] : undefined, count: e.length >= 9 ? e[8] : null, drops30: e.length >= 11 ? e[9] : null, drops90: e.length >= 11 ? e[10] : null };
+  const out = { price: a.price, rank: a.rank, roi: null, fail: null };
+  if (!(a.price >= MIN_AMZ_PRICE)) out.fail = "Under $" + (MIN_AMZ_PRICE / 100).toFixed(2);
+  else if (!a.rank) out.fail = "No sales rank";
+  else if (a.rank > MAX_RANK) out.fail = "Rank over " + n(MAX_RANK);
+  else if (a.sold !== undefined && !(a.sold >= MIN_SOLD)) { const est = salesEstimate(a); if (est != null && est < MIN_SOLD) out.fail = `Under ${MIN_SOLD} sales/month`; }
+  if (a.price > 0 && cost > 0) {
+    const mult = Math.max(typeof a.count === "number" && a.count > 0 ? a.count : 0, titlePack(a.title), 1), price = a.price / 100;
+    const fees = price * (a.ref > 0 ? a.ref : EST_REF_PCT) / 100 + (typeof a.fba === "number" && a.fba >= 0 ? a.fba / 100 : EST_FBA / 100);
+    out.roi = (price - fees - cost * mult) / (cost * mult);
+    if (!out.fail && out.roi < MIN_ROI) out.fail = "ROI " + Math.round(out.roi * 100) + "%";
+  }
+  return out;
+}
+let watching = null;
+async function runWatch() {
+  const out = $("#watchOut"), days = Math.max(1, Math.min(365, +$("#watchDays").value || 60));
+  if (watching) { watching.stop = true; return; }
+  if (!(await loadKey())) { out.innerHTML = `<p class="err">Add your Keepa key first: upload any file, press Scan, and paste it once.</p>`; return; }
+  const db = await dbP; if (!db) { out.innerHTML = `<p class="err">Price watch needs the Tidy Sheets app running.</p>`; return; }
+  out.innerHTML = `<p class="note">Finding products that didn't pass…</p>`;
+  let offers;
+  try { offers = (await api("/api/offers/recent?days=" + days)).rows; } catch (e) { out.innerHTML = `<p class="err">Couldn't read History. Make sure the Tidy Sheets app is still running.</p>`; return; }
+  await loadVendors();
+  const byVendor = new Map(); offers.forEach(o => { if (!byVendor.has(o.vendor)) byVendor.set(o.vendor, []); byVendor.get(o.vendor).push(o); });
+  const cands = [], stores = new Map();
+  for (const [vk, list] of byVendor) {
+    const vref = db.doc("vendors/" + vk);
+    let chunks = [], rej = {}, words = [];
+    try { chunks = (await vref.collection("amazon").get()).docs.map(d => ({ id: d.id, codes: { ...((d.data() || {}).codes || {}) } })); } catch (e) { continue; }
+    try { const r = await db.doc("rejects/" + vk).get(); rej = (r.exists && r.data().ids) || {}; } catch (e) { /* none */ }
+    try { const b = await db.doc("bans/" + vk).get(); words = (b.exists && b.data().words) || []; } catch (e) { /* none */ }
+    const where = new Map(); chunks.forEach(c => Object.keys(c.codes).forEach(k => where.set(k, c)));
+    stores.set(vk, { vref, where, dirty: new Set() });
+    for (const o of list) {
+      const c = where.get(o.upc), e = c && c.codes[o.upc];
+      if (!Array.isArray(e) || missing(e) || !(o.cost > 0) || !(o.qty >= MIN_QTY)) continue;
+      if (rej[o.item] || rej[o.upc] || words.some(w => banRe(w).test(o.description || ""))) continue;
+      const before = watchCheck(e, o.cost);
+      if (before.fail) cands.push({ o, vk, before, old: e });
+    }
+  }
+  if (!cands.length) { out.innerHTML = `<p class="note">Nothing to re-check: every product offered in the last ${n(days)} days that's on Amazon either passed already or was rejected by you.</p>`; return; }
+  watching = { stop: false }; $("#watchGo").textContent = "Stop";
+  const today = localDay(), passNow = [], codes = [...new Set(cands.map(c => c.o.upc_raw || c.o.upc))];
+  let done = 0, tokens = null;
+  try {
+    for (let i = 0; i < codes.length && !watching.stop; ) {
+      out.innerHTML = `<p class="note">Re-checking ${n(cands.length)} products that didn't pass… ${n(done)} of ${n(codes.length)}${tokens != null ? ` · ${n(tokens)} Keepa tokens left` : ""} · ${n(passNow.length)} pass now so far</p>`;
+      const batch = codes.slice(i, i + BATCH);
+      const { status, j } = await keepaGet(`https://api.keepa.com/product?key=${encodeURIComponent(keepaKey)}&domain=1&history=1&days=365&stats=1&code=${batch.join(",")}`);
+      if (!j) throw new Error("HTTP " + status);
+      if (typeof j.tokensLeft === "number") tokens = j.tokensLeft;
+      if (!Array.isArray(j.products)) {
+        if (status === 429 || (typeof j.tokensLeft === "number" && j.tokensLeft <= 0)) { await sleep(Math.max(5000, Math.min(j.refillIn || 60000, 15 * 60000))); continue; }
+        throw new Error((j.error && (j.error.message || j.error.type)) || "HTTP " + status);
+      }
+      const hit = new Map();
+      for (const p of j.products) { const e = keepaEntry(p, today); [...(p.upcList || []), ...(p.eanList || [])].map(normUpc).forEach(c => { if (!hit.has(c)) hit.set(c, e); }); }
+      for (const cand of cands.filter(c => batch.includes(c.o.upc_raw || c.o.upc))) {
+        const e = hit.get(cand.o.upc); if (!e) continue;
+        const now = watchCheck(e, cand.o.cost), st = stores.get(cand.vk), entry = e.slice();
+        if (!now.fail) { while (entry.length < 12) entry.push(null); entry[12] = cand.old[2] || -1; passNow.push({ ...cand, now }); }
+        const c = st.where.get(cand.o.upc); c.codes[cand.o.upc] = entry; st.dirty.add(c);   // the company's saved result is updated too
+      }
+      done += batch.length; i += BATCH;
+    }
+  } catch (e) {
+    out.innerHTML = `<p class="err">Keepa stopped the check (${esc(e.message || e)}). Press Check now to try again.</p>`;
+  }
+  for (const st of stores.values()) for (const c of st.dirty) { try { await st.vref.collection("amazon").doc(c.id).set({ codes: c.codes }); } catch (e) { /* next run */ } }
+  const stopped = watching.stop; watching = null; $("#watchGo").textContent = "Check now";
+  const usd = v => v == null ? "" : "$" + Number(v).toFixed(2);
+  if (/Keepa stopped/.test(out.innerHTML) && !passNow.length) return;
+  out.innerHTML = `<p class="note">Re-checked <b>${n(done)}</b> of ${n(codes.length)} products that didn't pass${stopped ? " (stopped)" : ""} · <b class="ok">${n(passNow.length)} pass now</b>${tokens != null ? ` · ${n(tokens)} Keepa tokens left` : ""}.`
+    + (passNow.length ? ` Open the company's latest file and they show in Kept, tagged “price went up”.` : ` Nothing moved enough to pass yet.`) + `</p>`
+    + (passNow.length ? `<div class="tbl"><table><thead><tr><th>Company</th><th>UPC</th><th>Product</th><th>Our cost</th><th>Qty</th><th>Amazon then</th><th>Amazon now</th><th>ROI now</th><th>Was</th><th>Offered</th></tr></thead><tbody>`
+      + passNow.sort((a, b) => b.now.roi - a.now.roi).map(x => `<tr><td class="nw"><b>${esc(x.o.vendor_name || x.o.vendor)}</b></td><td class="nw">${esc(x.o.upc_raw || x.o.upc)}</td><td class="w">${esc(x.o.description || "")}</td>`
+        + `<td class="n">${usd(x.o.cost)}</td><td class="n">${x.o.qty == null ? "" : n(x.o.qty)}</td><td class="n">${usd(x.before.price / 100)}</td><td class="n"><b>${usd(x.now.price / 100)}</b></td>`
+        + `<td class="n"><b class="ok">${Math.round(x.now.roi * 100)}%</b></td><td class="nw">${esc(x.before.fail)}</td><td class="more" style="text-align:left">${esc(x.o.day)} · ${esc(x.o.file || "")}</td></tr>`).join("")
+      + `</tbody></table></div>` : "");
+}
 async function searchHistory() {
   const q = $("#histQ").value.trim(), out = $("#histOut");
   if (!q) return;
@@ -2477,6 +2600,11 @@ $("#histBtn").addEventListener("click", () => {
 });
 $("#histClose").addEventListener("click", () => { $("#historyPanel").hidden = true; $("#histBtn").setAttribute("aria-expanded", "false"); });
 $("#histForm").addEventListener("submit", e => { e.preventDefault(); searchHistory(); });
+$("#watchBtn").addEventListener("click", () => {
+  const p = $("#watchPanel"); p.hidden = !p.hidden; $("#watchBtn").setAttribute("aria-expanded", String(!p.hidden));
+});
+$("#watchClose").addEventListener("click", () => { $("#watchPanel").hidden = true; $("#watchBtn").setAttribute("aria-expanded", "false"); });
+$("#watchForm").addEventListener("submit", e => { e.preventDefault(); runWatch(); });
 $("#quit").addEventListener("click", async () => {
   try { await api("/quit", {}); } catch (e) { /* already off */ }
   document.body.innerHTML = '<div class="wrap"><h1 style="font-family:var(--font-display)">Tidy Sheets is turned off.</h1><p>Double-click the Tidy Sheets icon on your Desktop to open it again.</p></div>';
