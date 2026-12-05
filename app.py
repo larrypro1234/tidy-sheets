@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 38
+VERSION = 39
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -85,6 +85,14 @@ def offers_save(b):
         con.execute("DELETE FROM offers WHERE file = ? AND day = ?", (b.get("file") or "", b["day"]))
         con.executemany("INSERT OR REPLACE INTO offers VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
     return len(rows)
+
+
+def offers_move(b):
+    """Move one uploaded file's History rows (file + day) to another company, when it was saved under the wrong one."""
+    with DB_LOCK, db() as con:
+        n = con.execute("UPDATE offers SET vendor = ?, vendor_name = ? WHERE file = ? AND day = ?",
+                        (b["vendor"], b.get("vendor_name"), b.get("file") or "", b["day"])).rowcount
+    return n
 
 
 def offers_find(q):
@@ -451,6 +459,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send('{"ok":true}')
         elif url.path == "/api/offers":
             self.send(json.dumps({"saved": offers_save(self.body())}))
+        elif url.path == "/api/offers/move":
+            self.send(json.dumps({"moved": offers_move(self.body())}))
         elif url.path == "/api/catalog":
             b = self.body()
             self.send(json.dumps(catalog_post(b.get("url", ""), b.get("payload") or {})))
@@ -985,10 +995,16 @@ let sheets = [], active = 0, fileName = "", prefix = "", cur = null, hist = null
 let vendors = [], vendor = null, lastWrite = null;
 const slug = s => String(s).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "company";
 const vkey = () => vendor.key;
-const GENERIC = /^(inventory|inv|deals?|offers?|list|prices?|pricing|pricelist|products?|export|report|sheet|data|copy|new|file|untitled|book|stock|stocklist|catalog|items?|download|spreadsheet|workbook|availability|closeouts?|specials?|weekly|daily)$/i;
+const GENERIC = /^(inventory|inv|deals?|offers?|list|prices?|pricing|pricelist|products?|export|report|sheet|data|copy|new|file|untitled|book|stock|stocklist|catalog|items?|download|spreadsheet|workbook|availability|closeouts?|specials?|weekly|daily|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?|scan|merged|clean|combined|manifest|current|excel|everything|wall)$/i;
 function filePrefix(name) {
   const first = name.replace(/\.[^.]+$/, "").split(/[-_\s]+/).find(Boolean) || "";
   return /[a-z]/i.test(first) && !GENERIC.test(first) ? first.toUpperCase() : "";
+}
+// Companies whose name is written in the file name ("Bazaar 12-01-26 …" → The Bazaar). Short or generic names are skipped.
+const flatName = t => String(t || "").toLowerCase().replace(/^the\s+/, "").replace(/\b(inc|llc|ltd|co|corp|company|distributors?|distribution|wholesale|group|trading|sales)\b/g, "").replace(/[^a-z0-9]+/g, "");
+function namedInFile(name) {
+  const f = String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  return vendors.filter(v => { const k = flatName(v.name); return k.length >= 4 && f.includes(k); });
 }
 async function loadVendors() {
   const db = await dbP; if (!db) return;
@@ -1772,6 +1788,11 @@ async function remember() {
     await vref.set(next);
     lastWrite = { key: vkey(), before, metaBefore: meta };
     vendors = vendors.filter(v => v.key !== vkey()).concat({ key: vkey(), name: vendor.name, prefixes });
+    if (prefix) for (const o of vendors.filter(v => v.key !== vkey() && v.prefixes.includes(prefix))) {
+      const oref = db.doc("vendors/" + o.key), os = await oref.get();
+      if (os.exists) await oref.set({ ...os.data(), prefixes: (os.data().prefixes || []).filter(x => x !== prefix) });
+      o.prefixes = o.prefixes.filter(x => x !== prefix);
+    }
   } catch (e) {
     hist = { status: "error", code: e && e.code };
   }
@@ -1815,6 +1836,11 @@ function show() {
   else if (hist.status === "off") note = `New-product tracking works when this page is opened in Claude while signed in.`;
   else note = `<span class="err">Couldn't load or save what you've seen from ${vn}.</span> Upload the file again to retry.`;
 
+  // The file name mentions another company than the one chosen: say so, with a one-click switch.
+  const others = vendor ? namedInFile(fileName).filter(v => v.key !== vendor.key) : [];
+  if (others.length && !namedInFile(fileName).some(v => v.key === vendor.key))
+    note = `<span class="err"><b>Check the company:</b> the file name says “${esc(others[0].name)}”, but this is saved under ${vn}.</span> `
+      + `<button class="btn sm" type="button" data-switch="${esc(others[0].key)}">Switch to ${esc(others[0].name)}</button><br>` + note;
   const tab = (k, label, count) => `<button class="vtab" type="button" data-view="${k}" aria-pressed="${view === k}">${label} <span>${n(count)}</span></button>`;
   $("#info").innerHTML = `<div class="note">${note}</div>`
     + `<div class="views">${freshRows.length ? tab("new", "New", freshRows.length) : ""}${tab("kept", qj < 0 ? "All products" : "Kept", kept.length)}${rejected.length ? tab("rejected", "Under " + MIN_QTY, rejected.length) : ""}${banned.length ? tab("banned", "Banned", banned.length) : ""}${low.length ? tab("low", "Didn't pass", low.length) : ""}${notOn.length ? tab("noamz", "Not on Amazon", notOn.length) : ""}${mine.length ? tab("mine", "You rejected", mine.length) : ""}`
@@ -2163,7 +2189,10 @@ async function loadFile(f) {
   lastWrite = null;
   const db = await dbP;
   await loadVendors();
-  const match = prefix && vendors.find(v => v.prefixes.includes(prefix) || v.key === slug(prefix));
+  // A company written in the file name wins; otherwise the start of the file name you used for a company before.
+  const named = namedInFile(f.name);
+  const byPrefix = prefix && vendors.find(v => v.prefixes.includes(prefix) || v.key === slug(prefix));
+  const match = named.length === 1 ? named[0] : byPrefix && (!named.length || named.includes(byPrefix)) ? byPrefix : null;
   vendor = match ? { key: match.key, name: match.name } : (!db ? { key: slug(prefix || "file"), name: prefix || "This file" } : null);
   await loadBans(); await loadRejects(); await loadAmazon();
   compute(); hist = vendor ? { status: "loading" } : { status: "pick" }; show(); renderVendorBar();
@@ -2216,6 +2245,19 @@ function recordOffers() {
   }
   api("/api/offers", { vendor: vendor.key, vendor_name: vendor.name, day: uploadDay || localDay(), file: fileName, rows }).catch(() => { /* recorded next upload */ });
 }
+// "Fix" in History: pick the right company for a file that was saved under the wrong one.
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-fix-file]"); if (!b) return;
+  await loadVendors();
+  const list = vendors.slice().sort((x, y) => x.name.localeCompare(y.name));
+  const td = b.parentElement;
+  td.innerHTML = `<select aria-label="Right company"><option value="" selected disabled>Right company…</option>${list.map(v => `<option value="${esc(v.key)}">${esc(v.name)}</option>`).join("")}</select>`;
+  td.querySelector("select").addEventListener("change", async ev => {
+    const v = list.find(x => x.key === ev.target.value); if (!v) return;
+    try { await api("/api/offers/move", { file: b.dataset.fixFile, day: b.dataset.fixDay, vendor: v.key, vendor_name: v.name }); } catch (err) { td.innerHTML = `<span class="err">Couldn't move it</span>`; return; }
+    searchHistory();
+  });
+});
 async function searchHistory() {
   const q = $("#histQ").value.trim(), out = $("#histOut");
   if (!q) return;
@@ -2227,7 +2269,7 @@ async function searchHistory() {
   const usd = v => v == null ? "" : "$" + Number(v).toFixed(2);
   out.innerHTML = `<p class="note"><b>${n(rows.length)}</b> ${rows.length === 1 ? "offer" : "offers"} from <b>${n(companies.size)}</b> ${companies.size === 1 ? "company" : "companies"}${upcs.size > 1 ? ` across ${n(upcs.size)} products` : ""}${rows.length >= 300 ? " (showing the latest 300)" : ""}.</p>`
     + `<div class="tbl"><table><thead><tr><th>Date</th><th>Company</th><th>Our cost</th><th>Qty</th><th>UPC</th><th>Product</th><th>File</th></tr></thead><tbody>`
-    + rows.map(r => `<tr><td class="d">${esc(r.day)}</td><td class="nw"><b>${esc(r.vendor_name || r.vendor)}</b></td><td class="n">${usd(r.cost)}</td><td class="n">${r.qty == null ? "" : n(r.qty)}</td>`
+    + rows.map(r => `<tr><td class="d">${esc(r.day)}</td><td class="nw"><b>${esc(r.vendor_name || r.vendor)}</b> <button class="btn sm ghost" type="button" data-fix-file="${esc(r.file || "")}" data-fix-day="${esc(r.day)}" title="Wrong company? Move this whole file to the right one">Fix</button></td><td class="n">${usd(r.cost)}</td><td class="n">${r.qty == null ? "" : n(r.qty)}</td>`
       + `<td class="nw">${esc(r.upc_raw || r.upc)}</td><td class="w">${esc(r.description || "")}</td><td class="more" style="text-align:left">${esc(r.file || "")}</td></tr>`).join("")
     + `</tbody></table></div>`;
 }
@@ -2291,6 +2333,11 @@ $("#file").addEventListener("change", e => {
   const d = f && dlFiles.find(x => x.name === f.name);
   if (d) { markHandled(d.mtime); renderDlBar(); }
   loadFile(f); e.target.value = "";
+});
+$("#info").addEventListener("click", e => {
+  const b = e.target.closest("button[data-switch]"); if (!b) return;
+  const found = vendors.find(x => x.key === b.dataset.switch);
+  if (found) useVendor({ key: found.key, name: found.name });
 });
 $("#vendorSel").addEventListener("change", e => {
   const v = e.target.value;
