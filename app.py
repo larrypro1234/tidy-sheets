@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 40
+VERSION = 41
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -337,7 +337,7 @@ def recent_downloads(days=7, limit=8):
         files = [f for f in DOWNLOADS.iterdir()
                  if f.is_file() and f.suffix.lower() in SHEET_TYPES and not f.name.startswith(("~$", "."))]
     except PermissionError:
-        return {"error": "no_access", "files": []}
+        return {"error": "no_access", "files": [], "python": os.path.realpath(sys.executable)}
     except FileNotFoundError:
         return {"files": []}
     since = time.time() - days * 86400
@@ -537,6 +537,10 @@ def main():
             continue
     url = f"http://localhost:{port}"
     print(f"\nTidy Sheets is running at {url}")
+    if recent_downloads().get("error") == "no_access":
+        print(f"\nmacOS is blocking the Downloads folder, so new downloads won't pop up in Tidy Sheets.\n"
+              f"Fix: System Settings > Privacy & Security > Full Disk Access > turn on Terminal and this python:\n"
+              f"  {os.path.realpath(sys.executable)}\nThen quit Terminal (Cmd+Q) and start Tidy Sheets again.")
     print("Keep this Terminal window open. Press Control + C here to quit.\n")
     if "--no-open" not in sys.argv:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
@@ -2406,8 +2410,18 @@ function markHandled(mtime) {
   dlHandled = Math.max(dlHandled, mtime);
   try { localStorage.setItem("tidyDlHandled", String(dlHandled)); } catch (e) { /* this visit only */ }
 }
+let dlBlocked = null, dlBlockedHidden = false;
 function renderDlBar() {
   const fresh = dlFiles.filter(f => f.mtime > dlHandled + 0.5), bar = $("#dlBar");
+  if (dlBlocked && !dlBlockedHidden) {
+    bar.hidden = false;
+    bar.innerHTML = `<span><span class="err">Tidy Sheets can't see your Downloads folder — macOS is blocking it.</span> `
+      + `Fix: System Settings → Privacy &amp; Security → <b>Full Disk Access</b> → turn on <b>Terminal</b>`
+      + (dlBlocked.python ? ` and <b>python</b> (click + , press ⌘⇧G and paste <code>${esc(dlBlocked.python)}</code>)` : "")
+      + `. Then quit Terminal (⌘Q) and start Tidy Sheets again.</span><span class="grow"></span>`
+      + `<button class="btn sm ghost" type="button" data-hide-blocked="1">Hide</button>`;
+    return;
+  }
   bar.hidden = !fresh.length;
   if (!fresh.length) return;
   const f = fresh[0];
@@ -2418,7 +2432,10 @@ function renderDlBar() {
 }
 async function checkDownloads() {
   if (document.visibilityState !== "visible") return;
-  try { dlFiles = (await api("/api/downloads")).files || []; } catch (e) { return; }
+  let r;
+  try { r = await api("/api/downloads"); } catch (e) { return; }
+  dlFiles = r.files || [];
+  dlBlocked = r.error === "no_access" ? r : null;
   renderDlBar();
 }
 async function openDownload(name) {
@@ -2438,6 +2455,7 @@ $("#dlBar").addEventListener("click", e => {
   const b = e.target.closest("button");
   if (!b) return;
   const fresh = dlFiles.filter(f => f.mtime > dlHandled + 0.5);
+  if (b.dataset.hideBlocked) { dlBlockedHidden = true; renderDlBar(); return; }
   if (b.dataset.open) openDownload(b.dataset.open);
   else if (b.dataset.dismiss) { markHandled(fresh[0].mtime); renderDlBar(); }
   else if (b.dataset.more) {
