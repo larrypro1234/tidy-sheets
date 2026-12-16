@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 41
+VERSION = 42
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -1169,23 +1169,41 @@ function postExp(v) {
   return /^(no|none|n\/?a)\b/i.test(s) ? "NA" : s;
 }
 async function openPost(k) {
-  await catalogReady;
-  if (!catalog.url) return openSetup("Connect your catalog first. After that, the Post button sends products straight to it.");
   const r = rowByKey(k);
   if (!r) return;
-  postRow = r;
   const R = cur.R, dj = descColumn(R), a = amzOf(r), raw = upcDigits(r.val[cur.upj]);
   const brandCol = R.cols.findIndex(c => /\bbrand\b/i.test(cname(c)));
-  $("#pTitle").textContent = dj >= 0 ? String(r.val[dj] || "") : "";
   const ec = econ(r);
-  $("#pInfo").textContent = [ec && ec.offer ? "Max offer $" + ec.maxUnit.toFixed(2) + "/unit" : cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? "Our cost $" + r.val[cur.cj].toFixed(2) : "", a && a.price ? "Amazon $" + (a.price / 100).toFixed(2) : "", a && a.asin ? a.asin : ""].filter(Boolean).join(" · ");
-  $("#pBrand").value = brandCol >= 0 && r.val[brandCol] ? String(r.val[brandCol]) : "";
   // Filled in from the row: our cost per unit, the total qty and the best-by date (all can still be changed).
   const unitCost = cur.cj >= 0 && typeof r.val[cur.cj] === "number" ? r.val[cur.cj] : null;
   const qty = cur.units(r);
-  $("#pPrice").value = unitCost != null ? unitCost.toFixed(2) : "";
-  $("#pMoq").value = typeof qty === "number" && qty > 0 ? String(Math.round(qty)) : "";
-  $("#pExp").value = postExp(cur.ej >= 0 && r.val[cur.ej] != null ? fmt(r.val[cur.ej], R.cols[cur.ej]) : null);   // as shown in the table, e.g. 2027-05-31
+  return openPostWith({
+    key: r, from: "table", title: dj >= 0 ? String(r.val[dj] || "") : "",
+    info: [ec && ec.offer ? "Max offer $" + ec.maxUnit.toFixed(2) + "/unit" : unitCost != null ? "Our cost $" + unitCost.toFixed(2) : "", a && a.price ? "Amazon $" + (a.price / 100).toFixed(2) : "", a && a.asin ? a.asin : ""].filter(Boolean).join(" · "),
+    brand: brandCol >= 0 && r.val[brandCol] ? String(r.val[brandCol]) : "", price: unitCost,
+    moq: typeof qty === "number" && qty > 0 ? qty : null,
+    exp: postExp(cur.ej >= 0 && r.val[cur.ej] != null ? fmt(r.val[cur.ej], R.cols[cur.ej]) : null),   // as shown in the table, e.g. 2027-05-31
+    upc: raw });
+}
+// From a History lookup row: what was offered (company, day, cost, qty).
+function openPostFromHistory(o) {
+  const raw = upcDigits(o.upc_raw || o.upc);
+  return openPostWith({ key: o, from: "history", title: o.description || "", brand: "",
+    info: [`${o.vendor_name || o.vendor} · ${o.day}`, o.cost != null ? "Our cost $" + Number(o.cost).toFixed(2) : ""].filter(Boolean).join(" · "),
+    price: o.cost != null ? Number(o.cost) : null, moq: o.qty > 0 ? o.qty : null, exp: "NA", upc: raw });
+}
+let postFrom = "table";
+async function openPostWith(d) {
+  await catalogReady;
+  if (!catalog.url) return openSetup("Connect your catalog first. After that, the Post button sends products straight to it.");
+  const r = d.key, raw = d.upc;
+  postRow = r; postFrom = d.from;
+  $("#pTitle").textContent = d.title;
+  $("#pInfo").textContent = d.info;
+  $("#pBrand").value = d.brand || "";
+  $("#pPrice").value = d.price != null ? d.price.toFixed(2) : "";
+  $("#pMoq").value = d.moq ? String(Math.round(d.moq)) : "";
+  $("#pExp").value = d.exp || "NA";
   $("#pUpc").value = raw.length === 11 ? "0" + raw : raw;
   $("#pImg").hidden = true; $("#pImg").removeAttribute("src"); $("#pImg").dataset.url = "";
   $("#pGo").disabled = false; $("#pStatus").textContent = "";
@@ -1220,10 +1238,11 @@ async function sendPost(e) {
     posted[u] = { day: localDay(), row: res.row || null, price };
     (await dbP).doc("catalog/posted").set({ upcs: posted }).catch(() => {});
   }
-  if (res.ok) { $("#postDlg").hidden = true; show(); return; }
+  const refresh = () => { if (postFrom === "history") renderHistory(); else if (cur) show(); };
+  if (res.ok) { $("#postDlg").hidden = true; refresh(); return; }
   $("#pGo").disabled = false;
   $("#pStatus").innerHTML = res.duplicate ? `This UPC is already in your catalog (row ${esc(res.row)}). Marked as posted.` : `<span class="err">${esc(res.error || "Posting didn't work.")}</span>`;
-  if (res.duplicate) show();
+  if (res.duplicate) refresh();
 }
 
 async function loadRejects() {
@@ -2287,6 +2306,11 @@ function recordOffers() {
   }
   api("/api/offers", { vendor: vendor.key, vendor_name: vendor.name, day: uploadDay || localDay(), file: fileName, rows }).catch(() => { /* recorded next upload */ });
 }
+// "Post" in History: send that offer to the catalog.
+document.addEventListener("click", e => {
+  const b = e.target.closest("button[data-hpost]"); if (!b) return;
+  const o = histRows[+b.dataset.hpost]; if (o) openPostFromHistory(o);
+});
 // "Fix" in History: pick the right company for a file that was saved under the wrong one.
 document.addEventListener("click", async e => {
   const b = e.target.closest("button[data-fix-file]"); if (!b) return;
@@ -2392,11 +2416,19 @@ async function searchHistory() {
   let rows;
   try { rows = (await api("/api/offers?q=" + encodeURIComponent(q))).rows; } catch (e) { out.innerHTML = `<p class="err">Couldn't search. Make sure the Tidy Sheets app is still running.</p>`; return; }
   if (!rows.length) { out.innerHTML = `<p class="note">No offers found for “${esc(q)}”. Only files uploaded since this feature was added are recorded.</p>`; return; }
+  histRows = rows; await catalogReady; renderHistory();
+}
+let histRows = [];
+function renderHistory() {
+  const rows = histRows, out = $("#histOut");
+  if (!rows.length) return;
+  const postCell = (r, i) => { const u = normUpc(r.upc_raw || r.upc); if (!u) return "<td></td>"; const done = posted[u];
+    return `<td>${done ? `<span class="pill posted" title="Posted ${esc(done.day || "")}${done.row ? ", row " + done.row : ""}">Posted ✓</span>` : `<button class="rowbtn post" type="button" data-hpost="${i}">Post</button>`}</td>`; };
   const companies = new Set(rows.map(r => r.vendor_name || r.vendor)), upcs = new Set(rows.map(r => r.upc));
   const usd = v => v == null ? "" : "$" + Number(v).toFixed(2);
   out.innerHTML = `<p class="note"><b>${n(rows.length)}</b> ${rows.length === 1 ? "offer" : "offers"} from <b>${n(companies.size)}</b> ${companies.size === 1 ? "company" : "companies"}${upcs.size > 1 ? ` across ${n(upcs.size)} products` : ""}${rows.length >= 300 ? " (showing the latest 300)" : ""}.</p>`
-    + `<div class="tbl"><table><thead><tr><th>Date</th><th>Company</th><th>Our cost</th><th>Qty</th><th>UPC</th><th>Product</th><th>File</th></tr></thead><tbody>`
-    + rows.map(r => `<tr><td class="d">${esc(r.day)}</td><td class="nw"><b>${esc(r.vendor_name || r.vendor)}</b> <button class="btn sm ghost" type="button" data-fix-file="${esc(r.file || "")}" data-fix-day="${esc(r.day)}" title="Wrong company? Move this whole file to the right one">Fix</button></td><td class="n">${usd(r.cost)}</td><td class="n">${r.qty == null ? "" : n(r.qty)}</td>`
+    + `<div class="tbl"><table><thead><tr><th></th><th>Date</th><th>Company</th><th>Our cost</th><th>Qty</th><th>UPC</th><th>Product</th><th>File</th></tr></thead><tbody>`
+    + rows.map((r, i) => `<tr>${postCell(r, i)}<td class="d">${esc(r.day)}</td><td class="nw"><b>${esc(r.vendor_name || r.vendor)}</b> <button class="btn sm ghost" type="button" data-fix-file="${esc(r.file || "")}" data-fix-day="${esc(r.day)}" title="Wrong company? Move this whole file to the right one">Fix</button></td><td class="n">${usd(r.cost)}</td><td class="n">${r.qty == null ? "" : n(r.qty)}</td>`
       + `<td class="nw">${esc(r.upc_raw || r.upc)}</td><td class="w">${esc(r.description || "")}</td><td class="more" style="text-align:left">${esc(r.file || "")}</td></tr>`).join("")
     + `</tbody></table></div>`;
 }
