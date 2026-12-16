@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 42
+VERSION = 43
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -2416,9 +2416,21 @@ async function searchHistory() {
   let rows;
   try { rows = (await api("/api/offers?q=" + encodeURIComponent(q))).rows; } catch (e) { out.innerHTML = `<p class="err">Couldn't search. Make sure the Tidy Sheets app is still running.</p>`; return; }
   if (!rows.length) { out.innerHTML = `<p class="note">No offers found for “${esc(q)}”. Only files uploaded since this feature was added are recorded.</p>`; return; }
-  histRows = rows; await catalogReady; renderHistory();
+  histRows = rows; await catalogReady;
+  histRejects = new Map();
+  await Promise.all([...new Set(rows.map(r => r.vendor))].map(async v => {
+    try { const d = (await api("/api/doc?path=" + encodeURIComponent("rejects/" + v))).data; histRejects.set(v, (d && d.ids) || {}); histRejectNames.set(v, d && d.vendor); } catch (e) { /* shown without */ }
+  }));
+  renderHistory();
 }
-let histRows = [];
+let histRows = [], histRejects = new Map(), histRejectNames = new Map();
+// The key a History row was rejected under (its SKU/item or its UPC), with the day, or null.
+function histRejected(r) {
+  const ids = histRejects.get(r.vendor) || {}, item = String(r.item || "").trim().toUpperCase(), u = normUpc(r.upc_raw || r.upc);
+  if (item && ids[item]) return { key: item, day: ids[item] };
+  for (const k in ids) if (u && normUpc(k) === u) return { key: k, day: ids[k] };
+  return null;
+}
 function renderHistory() {
   const rows = histRows, out = $("#histOut");
   if (!rows.length) return;
@@ -2426,12 +2438,23 @@ function renderHistory() {
     return `<td>${done ? `<span class="pill posted" title="Posted ${esc(done.day || "")}${done.row ? ", row " + done.row : ""}">Posted ✓</span>` : `<button class="rowbtn post" type="button" data-hpost="${i}">Post</button>`}</td>`; };
   const companies = new Set(rows.map(r => r.vendor_name || r.vendor)), upcs = new Set(rows.map(r => r.upc));
   const usd = v => v == null ? "" : "$" + Number(v).toFixed(2);
+  const rejCell = (r, i) => { const x = histRejected(r); return x ? ` <span class="pill bad" title="Hidden in every upload from this company">You rejected ${esc(x.day)}</span> <button class="btn sm ghost" type="button" data-hundo="${i}">Undo</button>` : ""; };
   out.innerHTML = `<p class="note"><b>${n(rows.length)}</b> ${rows.length === 1 ? "offer" : "offers"} from <b>${n(companies.size)}</b> ${companies.size === 1 ? "company" : "companies"}${upcs.size > 1 ? ` across ${n(upcs.size)} products` : ""}${rows.length >= 300 ? " (showing the latest 300)" : ""}.</p>`
     + `<div class="tbl"><table><thead><tr><th></th><th>Date</th><th>Company</th><th>Our cost</th><th>Qty</th><th>UPC</th><th>Product</th><th>File</th></tr></thead><tbody>`
     + rows.map((r, i) => `<tr>${postCell(r, i)}<td class="d">${esc(r.day)}</td><td class="nw"><b>${esc(r.vendor_name || r.vendor)}</b> <button class="btn sm ghost" type="button" data-fix-file="${esc(r.file || "")}" data-fix-day="${esc(r.day)}" title="Wrong company? Move this whole file to the right one">Fix</button></td><td class="n">${usd(r.cost)}</td><td class="n">${r.qty == null ? "" : n(r.qty)}</td>`
-      + `<td class="nw">${esc(r.upc_raw || r.upc)}</td><td class="w">${esc(r.description || "")}</td><td class="more" style="text-align:left">${esc(r.file || "")}</td></tr>`).join("")
+      + `<td class="nw">${esc(r.upc_raw || r.upc)}</td><td class="w">${esc(r.description || "")}${rejCell(r, i)}</td><td class="more" style="text-align:left">${esc(r.file || "")}</td></tr>`).join("")
     + `</tbody></table></div>`;
 }
+// "Undo" on a rejected History row: show it again in that company's uploads.
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-hundo]"); if (!b) return;
+  const o = histRows[+b.dataset.hundo], x = o && histRejected(o); if (!x) return;
+  const ids = { ...(histRejects.get(o.vendor) || {}) }; delete ids[x.key];
+  try { await (await dbP).doc("rejects/" + o.vendor).set({ vendor: histRejectNames.get(o.vendor) || o.vendor_name || o.vendor, ids }); } catch (err) { b.outerHTML = `<span class="err">Couldn't undo</span>`; return; }
+  histRejects.set(o.vendor, ids);
+  if (vendor && vkey() === o.vendor) { rejects.delete(x.key); if (cur) show(); }
+  renderHistory();
+});
 
 /* ---------- new files in Downloads ---------- */
 // Spreadsheets saved to ~/Downloads after the last one opened or dismissed are offered in a bar with an Open button.
