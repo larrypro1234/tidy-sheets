@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 43
+VERSION = 44
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -1698,7 +1698,9 @@ function qtyColumn(R) {
   const notQty = /\b(so|sold|sales|order|ordered|orders|on order|po|min|moq|case|cs|inner|pack|pk|pallet|reserved|alloc|allocated|committed|incoming|backorder)\b/i;
   const find = re => num.find(j => re.test(nm(j)) && !notQty.test(nm(j)));
   // "ava?i?l…" also catches misspellings like "Avalible".
-  return find(/\b(av|ava?i?l\w*)\b.*\b(qty|quantity)\b|\b(qty|quantity)\b.*\b(av|ava?i?l\w*)\b/i)  // "AV QTY", "Qty. Available"
+  // "Units Available" wins over "Boxes Available" / "Cases Available" when a sheet has both.
+  return find(/\bunits?\b.*\b(ava?i?l\w*|in ?stock|on ?hand)\b|\b(ava?i?l\w*|in ?stock|on ?hand)\b.*\bunits?\b/i)
+    ?? find(/\b(av|ava?i?l\w*)\b.*\b(qty|quantity)\b|\b(qty|quantity)\b.*\b(av|ava?i?l\w*)\b/i)  // "AV QTY", "Qty. Available"
     ?? find(/\b(ava?i?l\w*|in ?stock|on ?hand|oh|qoh|soh)\b/i)                                           // "IN STOCK", "On Hand", "TTL OH", "Cases Avalible"
     ?? find(/\b(qty|quantity)\b/i)
     ?? find(/\b(stock|units|inventory)\b/i) ?? -1;
@@ -1708,7 +1710,7 @@ function packColumn(R, qj) {
   if (!/\b(cases?|cs|ctns?|cartons?|boxes)\b/i.test(cname(R.cols[qj]))) return -1;
   const num = R.cols.map((c, j) => j).filter(j => j !== qj && R.cols[j].type === "number");
   const find = re => num.find(j => re.test(cname(R.cols[j])));
-  return find(/\b(pack ?size|case ?pack|cs ?pk|units? per (case|cs|ctn)|per (case|cs|ctn))\b/i) ?? find(/\b(pack|pk|count|ct)\b/i) ?? -1;
+  return find(/\b(pack ?size|case ?pack|cs ?pk|units? per (case|cs|ctn|box)|per (case|cs|ctn|box))\b/i) ?? find(/\b(pack|pk|count|ct)\b/i) ?? -1;
 }
 // The column that names each product: an ID-like column whose values are (nearly) all filled and different.
 function idColumn(R) {
