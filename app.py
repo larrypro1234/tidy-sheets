@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 44
+VERSION = 45
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -611,6 +611,7 @@ td .rej { color: var(--bad); }
 .fname { color: var(--muted); font-family: var(--font-data); font-size: 12px; overflow-wrap: anywhere; }
 .pill { display: inline-block; font-family: var(--font-data); font-size: 10.5px; font-weight: 500; letter-spacing: .06em; padding: 1px 6px; border-radius: 4px; color: var(--good); background: color-mix(in srgb, var(--good) 15%, transparent); }
 .pill.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); letter-spacing: 0; }
+.pill.asst { color: #fff; background: var(--bad); letter-spacing: .04em; font-weight: 600; cursor: help; }
 .bans { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; }
 .bans label { font-weight: 600; }
 .bans input { flex: 1 1 180px; min-width: 0; max-width: 280px; border: 1px solid var(--line); border-radius: var(--r); padding: 6px 10px; background: var(--bg); font: inherit; color: var(--ink); }
@@ -1975,9 +1976,14 @@ function show() {
   const shownCols = R.cols.map((c, j) => j).filter(j => j !== cur.upj && !(j === cur.idj && cur.upj >= 0 && /\b(id|sku|item|product ?(no|number|#)|part|code)\b|#/i.test(cname(R.cols[j]))) && !emptyPicCol(j) && !(showQty && j === cur.qj && cur.pj < 0) && !(amzCols && j === cur.ej));
   if (showQty) shownCols.unshift(QTY);
   if (cur.upj >= 0) shownCols.unshift(cur.upj);
+  // Assortments (several products under one listing) get a red ASSORTED tag in the first column, so they aren't bought as one item by mistake.
+  const ASST = /\b(asst|asstd|asst'd|assorted|assortment|assortments|assort)\b|\d+\s*-?\s*asst/i;
+  const asstOf = r => r.val.some(v => typeof v === "string" && !/^https?:\/\//i.test(v) && ASST.test(v));
+  const asstCol = shown.some(asstOf);
+  const asstTd = r => `<td class="nw">${asstOf(r) ? '<span class="pill asst" title="Assortment: several different items or styles under one listing. Check which ones you get before buying.">ASSORTED</span>' : ""}</td>`;
   const keepScroll = $("#sheet").scrollTop;
-  $("#sheet").innerHTML = `<table><thead><tr>${act ? "<th></th>" : ""}${hasPics ? "<th>Photo</th>" : ""}${badge ? "<th></th>" : ""}${reason ? `<th>${view === "banned" ? "Banned for" : "Why"}</th>` : ""}${amzCols ? "<th>ASIN</th><th>Amazon price</th><th>" + (offerMode() ? "Max offer" : "Our cost") + "</th><th>Profit</th><th>ROI</th><th>Best by</th><th title='Most bought in one month, past 12 months'>Best month</th>" : ""}${shownCols.map(j => j === QTY ? "<th>Total qty</th>" : `<th>${esc(R.cols[j].name)}</th>`).join("")}</tr></thead><tbody>${shown.map(r =>
-    `<tr>${act ? actTd(r) : ""}${hasPics ? photoTd(r) : ""}${badge ? `<td>${isNew(r) ? '<span class="pill">NEW</span>' : ""}</td>` : ""}${reason ? `<td><span class="pill bad">${esc(reasonOf(r))}</span></td>` : ""}${amzCols ? amzTd(r) : ""}${shownCols.map(j => j === QTY ? [cur.units(r), QTY] : [r.val[j], j]).map(([v, j]) => j === QTY ? `<td class="n"><b>${v == null ? "" : n(v)}</b>${r.qtyNotes && r.qtyNotes[cur.qj] ? `<span class="sub">${esc(r.qtyNotes[cur.qj])}</span>` : ""}</td>` : `<td class="${typeof v === "string" ? (/\s/.test(v) ? (v.length > 24 ? "w" : "") : (v.length <= 20 ? "nw" : "")) : cls(R.cols[j].type)}">${cellHtml(v, j)}${j === cur.upj && r.others ? dupTag(r) : ""}</td>`).join("")}</tr>`).join("")}</tbody>${view === "kept" && R.totalRows.length ? `<tfoot>${R.totalRows.map(r => `<tr>${act ? "<td></td>" : ""}${hasPics ? "<td></td>" : ""}${badge ? "<td></td>" : ""}${amzCols ? "<td></td><td></td><td></td><td></td><td></td><td></td><td></td>" : ""}${shownCols.map(j => j === QTY ? "<td></td>" : `<td>${esc(r.val[j] ?? "")}</td>`).join("")}</tr>`).join("")}</tfoot>` : ""}</table>${rows.length > LIMIT ? `<div class="more">Showing the first ${n(LIMIT)} of ${n(rows.length)} rows.</div>` : ""}`;
+  $("#sheet").innerHTML = `<table><thead><tr>${asstCol ? "<th></th>" : ""}${act ? "<th></th>" : ""}${hasPics ? "<th>Photo</th>" : ""}${badge ? "<th></th>" : ""}${reason ? `<th>${view === "banned" ? "Banned for" : "Why"}</th>` : ""}${amzCols ? "<th>ASIN</th><th>Amazon price</th><th>" + (offerMode() ? "Max offer" : "Our cost") + "</th><th>Profit</th><th>ROI</th><th>Best by</th><th title='Most bought in one month, past 12 months'>Best month</th>" : ""}${shownCols.map(j => j === QTY ? "<th>Total qty</th>" : `<th>${esc(R.cols[j].name)}</th>`).join("")}</tr></thead><tbody>${shown.map(r =>
+    `<tr>${asstCol ? asstTd(r) : ""}${act ? actTd(r) : ""}${hasPics ? photoTd(r) : ""}${badge ? `<td>${isNew(r) ? '<span class="pill">NEW</span>' : ""}</td>` : ""}${reason ? `<td><span class="pill bad">${esc(reasonOf(r))}</span></td>` : ""}${amzCols ? amzTd(r) : ""}${shownCols.map(j => j === QTY ? [cur.units(r), QTY] : [r.val[j], j]).map(([v, j]) => j === QTY ? `<td class="n"><b>${v == null ? "" : n(v)}</b>${r.qtyNotes && r.qtyNotes[cur.qj] ? `<span class="sub">${esc(r.qtyNotes[cur.qj])}</span>` : ""}</td>` : `<td class="${typeof v === "string" ? (/\s/.test(v) ? (v.length > 24 ? "w" : "") : (v.length <= 20 ? "nw" : "")) : cls(R.cols[j].type)}">${cellHtml(v, j)}${j === cur.upj && r.others ? dupTag(r) : ""}</td>`).join("")}</tr>`).join("")}</tbody>${view === "kept" && R.totalRows.length ? `<tfoot>${R.totalRows.map(r => `<tr>${asstCol ? "<td></td>" : ""}${act ? "<td></td>" : ""}${hasPics ? "<td></td>" : ""}${badge ? "<td></td>" : ""}${amzCols ? "<td></td><td></td><td></td><td></td><td></td><td></td><td></td>" : ""}${shownCols.map(j => j === QTY ? "<td></td>" : `<td>${esc(r.val[j] ?? "")}</td>`).join("")}</tr>`).join("")}</tfoot>` : ""}</table>${rows.length > LIMIT ? `<div class="more">Showing the first ${n(LIMIT)} of ${n(rows.length)} rows.</div>` : ""}`;
   $("#sheet").scrollTop = keepScroll;
 }
 
