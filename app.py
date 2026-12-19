@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 45
+VERSION = 46
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -309,23 +309,76 @@ def import_from_chrome():
 
 # ============================================================== KEEPA
 
+CATALOG_SITE_RE = r"^https://[a-z0-9-]+\.netlify\.app/[\w./-]*$"
+
+
 def catalog_post(url, payload):
-    """Send one product to the catalog sheet's Apps Script web app. Only script.google.com is allowed."""
-    if not re.match(r"^https://script\.google\.com/macros/s/[\w-]+/exec$", url or ""):
-        return {"ok": False, "error": "That isn't a Google Apps Script web app link (it should end in /exec)."}
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+    """Send to the catalog: the sheet's Apps Script web app, or the catalog site's own Tidy Sheets address (https on netlify.app).
+    Both speak the same JSON: add a product, {"action": "upcs"} and {"action": "costs", "rows": [...]}."""
+    site = bool(re.match(CATALOG_SITE_RE, url or ""))
+    if not site and not re.match(r"^https://script\.google\.com/macros/s/[\w-]+/exec$", url or ""):
+        return {"ok": False, "error": "That isn't a Google Apps Script web app link (it should end in /exec) or your catalog site's Tidy Sheets address."}
+    who = "Your catalog site" if site else "Google"
+    headers = {"Content-Type": "application/json"}
+    if site and (payload.get("key") or payload.get("secret")):
+        headers["Authorization"] = "Bearer " + (payload.get("key") or payload.get("secret"))
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:  # Google answers with a redirect to the result, which urllib follows
             text = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
+        if site:
+            try:
+                return json.loads(e.read().decode("utf-8", "replace"))
+            except Exception:
+                return {"ok": False, "error": f"{who} answered {e.code}."}
         return {"ok": False, "error": f"Google answered {e.code}. Check the web app link and that access is set to Anyone."}
     except Exception as e:
-        return {"ok": False, "error": f"Couldn't reach Google ({e})."}
+        return {"ok": False, "error": f"Couldn't reach {who} ({e})."}
     try:
         return json.loads(text)
     except Exception:
-        return {"ok": False, "error": "Google sent back a page instead of an answer. Check that the web app's access is set to Anyone."}
+        return {"ok": False, "error": f"{who} sent back a page instead of an answer." + ("" if site else " Check that the web app's access is set to Anyone.")}
 
+
+
+CATALOG_DAYS = 30
+SYNC_LOCK = threading.Lock()
+
+
+def catalog_sync():
+    """Fill Our cost, Vendor, Vendor stock and Last checked in the catalog sheet from the offers Tidy Sheets has seen.
+    For each catalog UPC: the cheapest offer of the last CATALOG_DAYS days (newest on a tie). The catalog price (COST) is never touched."""
+    c = doc_get("settings/catalog") or {}
+    if not c.get("url") or not c.get("secret"):
+        return {"ok": False, "error": "not_connected"}
+    with SYNC_LOCK:
+        # "key" (not "secret") so a catalog script from before this feature refuses it instead of adding an empty row.
+        r = catalog_post(c["url"], {"key": c["secret"], "action": "upcs"})
+        if not r.get("ok") or "upcs" not in r:
+            # A sheet script from before this feature checks d.secret, so it answers "Wrong secret" to our "key".
+            old = "wrong secret" in str(r.get("error", "")).lower() and not re.match(CATALOG_SITE_RE, c["url"])
+            res = {"ok": False, "error": "old_script" if old else "error", "detail": str(r.get("error", "") or "The catalog didn't send its list of UPCs.")}
+            doc_set("catalog/sync", {**res, "at": time.strftime("%Y-%m-%d %H:%M")})
+            return res
+        upcs = {str(u).lstrip("0") for u in r["upcs"] if u}
+        cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - CATALOG_DAYS * 86400))
+        with DB_LOCK, db() as con:
+            rows = con.execute("SELECT upc, vendor_name, vendor, day, cost, qty FROM offers WHERE day >= ? AND cost IS NOT NULL AND cost > 0",
+                               (cutoff,)).fetchall()
+        best = {}
+        for upc, vname, vkey, day, cost, qty in rows:
+            u = str(upc).lstrip("0")
+            if u not in upcs or (qty is not None and qty <= 0):
+                continue
+            b = best.get(u)
+            if b is None or cost < b["cost"] - 1e-9 or (abs(cost - b["cost"]) < 1e-9 and day > b["checked"]):
+                best[u] = {"upc": u, "cost": round(cost, 2), "vendor": vname or vkey, "stock": int(qty) if qty is not None else "", "checked": day}
+        out = catalog_post(c["url"], {"key": c["secret"], "action": "costs", "rows": list(best.values())}) if best else {"ok": True, "updated": 0}
+        res = {"ok": bool(out.get("ok")), "catalog": len(upcs), "found": len(best), "updated": out.get("updated", 0),
+               "error": "" if out.get("ok") else str(out.get("error", ""))}
+        doc_set("catalog/sync", {**res, "at": time.strftime("%Y-%m-%d %H:%M")})
+        return res
 
 DOWNLOADS = Path.home() / "Downloads"
 SHEET_TYPES = {".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".ods", ".pdf"}
@@ -479,6 +532,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(json.dumps({"saved": offers_save(self.body())}))
         elif url.path == "/api/offers/move":
             self.send(json.dumps({"moved": offers_move(self.body())}))
+        elif url.path == "/api/catalog/sync":
+            self.send(json.dumps(catalog_sync()))
         elif url.path == "/api/catalog":
             b = self.body()
             self.send(json.dumps(catalog_post(b.get("url", ""), b.get("payload") or {})))
@@ -707,6 +762,7 @@ td.d { font-family: var(--font-data); font-size: 12.5px; white-space: nowrap; }
   <div class="banner-upd" id="update" hidden><b>A new version of Tidy Sheets is ready.</b><button class="btn sm" id="updbtn" type="button">Update now</button></div>
   <div class="banner-imp" id="imported" hidden></div>
   <div class="banner-dl" id="dlBar" hidden></div>
+  <div class="banner-dl" id="catSync" role="status" hidden></div>
   <section class="hist" id="catSetup" hidden>
     <b>Connect your public catalog (one time)</b>
     <ol class="steps-list">
@@ -718,7 +774,7 @@ td.d { font-family: var(--font-data); font-size: 12.5px; white-space: nowrap; }
     </ol>
     <div class="row-gap"><button class="btn sm" id="catCopy" type="button">Copy script</button><span class="note" id="catCopyNote"></span></div>
     <textarea id="catScript" readonly hidden aria-label="Catalog script"></textarea>
-    <form id="catForm" class="row-gap"><input id="catUrl" placeholder="https://script.google.com/macros/s/…/exec" aria-label="Web app URL" autocomplete="off"><button class="btn sm" type="submit">Save</button><button class="btn sm ghost" id="catClose" type="button">Close</button></form>
+    <form id="catForm" class="row-gap"><input id="catUrl" placeholder="https://script.google.com/macros/s/…/exec" aria-label="Web app URL" autocomplete="off"><button class="btn sm" type="submit">Save</button><button class="btn sm ghost" id="catClose" type="button">Close</button><button class="btn sm ghost" id="catSyncNow" type="button" title="Fill in Our cost, Vendor, Vendor stock and Last checked for every catalog product now">Update catalog costs now</button></form>
     <p class="note" id="catNote"></p>
   </section>
   <div class="dlg-back" id="postDlg" hidden>
@@ -1104,7 +1160,7 @@ async function loadCatalog() {
 }
 const catalogReady = loadCatalog();
 function catalogScript() {
-  return `// Tidy Sheets → public catalog. Adds one product per request to the "Master List" sheet.
+  return `// Tidy Sheets → public catalog (v2). Adds products to the "Master List" sheet and fills in Our cost, Vendor, Vendor stock and Last checked.
 const SECRET = "${catalog.secret}";
 const SHEET = "Master List";
 
@@ -1112,17 +1168,48 @@ function doPost(e) {
   const out = o => ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
   let d;
   try { d = JSON.parse(e.postData.contents); } catch (err) { return out({ ok: false, error: "Bad request" }); }
-  if (d.secret !== SECRET) return out({ ok: false, error: "Wrong secret. Copy the script from Tidy Sheets again." });
+  if ((d.key || d.secret) !== SECRET) return out({ ok: false, error: "Wrong secret. Copy the script from Tidy Sheets again." });
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(SHEET) || ss.getSheets()[0];
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const width = sh.getLastColumn(), last = sh.getLastRow();
-    const head = sh.getRange(1, 1, 1, width).getValues()[0].map(h => String(h).replace(/[^A-Za-z]/g, "").toUpperCase());
+    let width = sh.getLastColumn(), last = sh.getLastRow();
+    let head = sh.getRange(1, 1, 1, width).getValues()[0].map(h => String(h).replace(/[^A-Za-z]/g, "").toUpperCase());
     const col = name => head.indexOf(name) + 1;
     const clean = v => String(v || "").replace(/\\D/g, "").replace(/^0+/, "");
     const upcCol = col("UPC");
+    // Tidy Sheets asks which UPCs are in the catalog, then sends Our cost / Vendor / Vendor stock / Last checked for them.
+    if (d.action === "upcs") {
+      const upcs = upcCol && last > 1 ? sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0])).filter(Boolean) : [];
+      return out({ ok: true, version: 2, upcs: upcs });
+    }
+    if (d.action === "costs") {
+      if (!upcCol || last < 2) return out({ ok: true, updated: 0 });
+      const names = [["OURCOST", "OUR COST"], ["VENDOR", "VENDOR"], ["VENDORSTOCK", "VENDOR STOCK"], ["LASTCHECKED", "LAST CHECKED"]];
+      // Add any missing column after the last header that has text (the sheet may have empty columns on the right).
+      let lastHead = head.reduce((m, h, i) => h ? i + 1 : m, 0);
+      for (const [key, label] of names) if (!col(key)) {
+        lastHead += 1;
+        if (lastHead > sh.getMaxColumns()) sh.insertColumnAfter(sh.getMaxColumns());
+        sh.getRange(1, lastHead).setValue(label).setFontWeight("bold").setHorizontalAlignment("center");
+        width = Math.max(width, lastHead);
+        head = sh.getRange(1, 1, 1, width).getValues()[0].map(h => String(h).replace(/[^A-Za-z]/g, "").toUpperCase());
+      }
+      const upcs = sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0]));
+      const at = {}; upcs.forEach((u, i) => { if (u) (at[u] = at[u] || []).push(i); });
+      const cols = names.map(([key]) => col(key));
+      const data = cols.map(c => sh.getRange(2, c, last - 1, 1).getValues());
+      let updated = 0;
+      for (const r of d.rows || []) for (const i of at[clean(r.upc)] || []) {
+        [Number(r.cost), r.vendor, r.stock === "" ? "" : Number(r.stock), r.checked].forEach((v, k) => { data[k][i][0] = v; });
+        updated++;
+      }
+      cols.forEach((c, k) => sh.getRange(2, c, last - 1, 1).setValues(data[k]));
+      sh.getRange(2, cols[0], last - 1, 1).setNumberFormat("$#,##0.00");
+      sh.getRange(2, cols[2], last - 1, 1).setNumberFormat("#,##0");
+      return out({ ok: true, updated: updated });
+    }
     if (upcCol && last > 1) {
       const upcs = sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0]));
       const i = upcs.indexOf(clean(d.upc));
@@ -1240,7 +1327,7 @@ async function sendPost(e) {
     (await dbP).doc("catalog/posted").set({ upcs: posted }).catch(() => {});
   }
   const refresh = () => { if (postFrom === "history") renderHistory(); else if (cur) show(); };
-  if (res.ok) { $("#postDlg").hidden = true; refresh(); return; }
+  if (res.ok) { $("#postDlg").hidden = true; refresh(); syncCatalog(); return; }
   $("#pGo").disabled = false;
   $("#pStatus").innerHTML = res.duplicate ? `This UPC is already in your catalog (row ${esc(res.row)}). Marked as posted.` : `<span class="err">${esc(res.error || "Posting didn't work.")}</span>`;
   if (res.duplicate) refresh();
@@ -2312,8 +2399,36 @@ function recordOffers() {
     rows.push({ upc, upc_raw: raw.length === 11 ? "0" + raw : raw, cost: cur.cj >= 0 ? num(r.val[cur.cj]) : null, qty: cur.units(r),
       item: keyOf(r) || "", description: dj >= 0 && r.val[dj] != null ? String(r.val[dj]).slice(0, 200) : "" });
   }
-  api("/api/offers", { vendor: vendor.key, vendor_name: vendor.name, day: uploadDay || localDay(), file: fileName, rows }).catch(() => { /* recorded next upload */ });
+  api("/api/offers", { vendor: vendor.key, vendor_name: vendor.name, day: uploadDay || localDay(), file: fileName, rows }).then(syncCatalog).catch(() => { /* recorded next upload */ });
 }
+// After every upload: fill Our cost / Vendor / Vendor stock / Last checked in the catalog sheet (cheapest offer of the last 30 days).
+let syncing = false;
+async function syncCatalog(manual) {
+  await catalogReady;
+  if (!catalog.url || syncing) return;
+  syncing = true;
+  const bar = $("#catSync");
+  if (manual) { bar.hidden = false; bar.innerHTML = "Updating your catalog's costs…"; }
+  let r;
+  try { r = await api("/api/catalog/sync", {}); } catch (e) { r = { ok: false, error: "offline" }; }
+  syncing = false;
+  if (r.ok) {
+    bar.hidden = false;
+    bar.innerHTML = `<span>Catalog updated: our cost, vendor and stock filled in for <b>${n(r.updated)}</b> of ${n(r.catalog)} products.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`;
+    if (!manual) setTimeout(() => { bar.hidden = true; }, 8000);
+  } else if (r.error === "old_script") {
+    bar.hidden = false;
+    bar.innerHTML = `<span><b>One-time step:</b> to fill in our cost, vendor and stock in your catalog, paste the new catalog script into your Google Sheet.</span><span class="row-gap"><button class="btn sm" type="button" data-syncsetup>Show me how</button><button class="btn sm ghost" type="button" data-synchide>Later</button></span>`;
+  } else if (manual) {
+    bar.hidden = false;
+    bar.innerHTML = `<span class="err">Couldn't update the catalog${r.detail || r.error ? ": " + esc(r.detail || r.error) : ""}.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`;
+  }
+}
+document.addEventListener("click", e => {
+  if (e.target.closest("[data-synchide]")) $("#catSync").hidden = true;
+  if (e.target.closest("[data-syncsetup]")) { $("#catSync").hidden = true; openSetup("Then click Deploy → Manage deployments → pencil (Edit) → Version: New version → Deploy. The web app link stays the same."); }
+  if (e.target.closest("#catSyncNow")) syncCatalog(true);
+});
 // "Post" in History: send that offer to the catalog.
 document.addEventListener("click", e => {
   const b = e.target.closest("button[data-hpost]"); if (!b) return;
@@ -2667,12 +2782,13 @@ $("#catCopy").addEventListener("click", async () => {
 $("#catForm").addEventListener("submit", async e => {
   e.preventDefault();
   const url = $("#catUrl").value.trim();
-  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url)) { $("#catNote").innerHTML = `<span class="err">That doesn't look right. Copy the Web app URL that ends in /exec.</span>`; return; }
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(url) && !/^https:\/\/[a-z0-9-]+\.netlify\.app\/[\w./-]*$/.test(url)) { $("#catNote").innerHTML = `<span class="err">That doesn't look right. Copy the Web app URL that ends in /exec.</span>`; return; }
   await catalogReady;
   catalog.url = url;
   await (await dbP).doc("settings/catalog").set(catalog);
   $("#catNote").textContent = "Saved. Click Post on any product to send it to your catalog.";
   setTimeout(() => { $("#catSetup").hidden = true; }, 1500);
+  syncCatalog(true);
 });
 $("#catClose").addEventListener("click", () => { $("#catSetup").hidden = true; });
 $("#histBtn").addEventListener("click", () => {
