@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 48
+VERSION = 49
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -380,8 +380,33 @@ def catalog_sync():
         out = catalog_post(c["url"], {"key": c["secret"], "action": "costs", "rows": list(best.values())}) if best else {"ok": True, "updated": 0}
         res = {"ok": bool(out.get("ok")), "catalog": len(upcs), "found": len(best), "updated": out.get("updated", 0),
                "error": "" if out.get("ok") else str(out.get("error", ""))}
+        # Amazon categories (from Keepa) for the site to turn into its own categories where a product has none.
+        cats = doc_get("catalog/categories") or {}
+        crow = [{"upc": u, "amazon_category": cats[u]} for u in sorted(upcs) if cats.get(u)]
+        if crow:
+            co = catalog_post(c["url"], {"key": c["secret"], "action": "categories", "rows": crow})
+            res["categorized"] = co.get("updated", 0) if co.get("ok") else 0
+            res["cat_error"] = "" if co.get("ok") else str(co.get("error", ""))
+        res["need_category"] = sorted(u for u in upcs if u not in cats)
         doc_set("catalog/sync", {**res, "at": time.strftime("%Y-%m-%d %H:%M")})
         return res
+
+
+def catalog_categories(rows):
+    """Save Amazon categories found on Keepa ({upc, category}; "" = not on Amazon, so it isn't looked up again) and send them to the site."""
+    cats = doc_get("catalog/categories") or {}
+    for r in rows or []:
+        u = re.sub(r"\D", "", str(r.get("upc", ""))).lstrip("0")
+        if u:
+            cats[u] = str(r.get("category") or "")[:300]
+    doc_set("catalog/categories", cats)
+    c = doc_get("settings/catalog") or {}
+    send = [{"upc": re.sub(r"\D", "", str(r.get("upc", ""))).lstrip("0"), "amazon_category": str(r.get("category"))[:300]} for r in rows or [] if r.get("category")]
+    if not send or not re.match(CATALOG_SITE_RE, c.get("url") or "") or not c.get("secret"):
+        return {"ok": True, "saved": len(rows or []), "updated": 0}
+    out = catalog_post(c["url"], {"key": c["secret"], "action": "categories", "rows": send})
+    return {"ok": True, "saved": len(rows or []), "updated": out.get("updated", 0) if out.get("ok") else 0,
+            "error": "" if out.get("ok") else str(out.get("error", ""))}
 
 DOWNLOADS = Path.home() / "Downloads"
 SHEET_TYPES = {".xlsx", ".xlsm", ".xls", ".csv", ".tsv", ".ods", ".pdf"}
@@ -535,6 +560,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(json.dumps({"saved": offers_save(self.body())}))
         elif url.path == "/api/offers/move":
             self.send(json.dumps({"moved": offers_move(self.body())}))
+        elif url.path == "/api/catalog/categories":
+            self.send(json.dumps(catalog_categories(self.body().get("rows"))))
         elif url.path == "/api/catalog/sync":
             self.send(json.dumps(catalog_sync()))
         elif url.path == "/api/catalog":
@@ -1148,7 +1175,9 @@ let bans = [], banSaves = Promise.resolve(), banErr = "";
 let rejects = new Map(), rejectSaves = Promise.resolve();
 /* ---------- posting to the public catalog ---------- */
 // The catalog sheet gets a small Apps Script web app (settings/catalog {url, secret}); posted UPCs are kept in catalog/posted.
-let catalog = null, posted = {}, postRow = null;
+let catalog = null, posted = {}, postRow = null, postCat = null;
+// Amazon's category path from a Keepa product, e.g. "Toys & Games > Dolls & Accessories > Dolls".
+const amzCategory = p => Array.isArray(p.categoryTree) ? p.categoryTree.map(c => c && c.name).filter(Boolean).join(" > ") : "";
 async function loadCatalog() {
   try {
     const db = await dbP;
@@ -1274,6 +1303,7 @@ async function openPostWith(d) {
   $("#pUpc").value = raw.length === 11 ? "0" + raw : raw;
   $("#pImg").hidden = true; $("#pImg").removeAttribute("src"); $("#pImg").dataset.url = "";
   $("#pGo").disabled = false; $("#pStatus").textContent = "";
+  postCat = null;
   $("#postDlg").hidden = false;
   $("#pPrice").focus();
   // Photo and brand from Keepa (1 token).
@@ -1287,6 +1317,7 @@ async function openPostWith(d) {
         const img = (Array.isArray(p.images) && p.images[0] && (p.images[0].l || p.images[0].m)) || String(p.imagesCSV || "").split(",")[0];
         if (img) { const url = "https://m.media-amazon.com/images/I/" + img; $("#pImg").src = url; $("#pImg").dataset.url = url; $("#pImg").hidden = false; }
         if (p.brand && !$("#pBrand").value) $("#pBrand").value = p.brand;
+        postCat = { upc: $("#pUpc").value, category: amzCategory(p) };
       }
       $("#pStatus").textContent = p ? "" : "Keepa had no photo for this UPC. You can still post it.";
     } catch (e) { $("#pStatus").textContent = "Couldn't get the photo from Keepa. You can still post it."; }
@@ -1306,7 +1337,11 @@ async function sendPost(e) {
     (await dbP).doc("catalog/posted").set({ upcs: posted }).catch(() => {});
   }
   const refresh = () => { if (postFrom === "history") renderHistory(); else if (cur) show(); };
-  if (res.ok) { $("#postDlg").hidden = true; refresh(); syncCatalog(); return; }
+  if (res.ok) {
+    $("#postDlg").hidden = true; refresh();
+    if (postCat && normUpc(postCat.upc) === u && postCat.category) await api("/api/catalog/categories", { rows: [postCat] }).catch(() => {});
+    syncCatalog(); return;
+  }
   $("#pGo").disabled = false;
   $("#pStatus").innerHTML = res.duplicate ? `This UPC is already in your catalog (row ${esc(res.row)}). Marked as posted.` : `<span class="err">${esc(res.error || "Posting didn't work.")}</span>`;
   if (res.duplicate) refresh();
@@ -2394,6 +2429,7 @@ async function syncCatalog(manual) {
   if (r.ok) {
     bar.hidden = false;
     bar.innerHTML = `<span>Catalog updated: our cost, vendor and stock filled in for <b>${n(r.updated)}</b> of ${n(r.catalog)} products.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`;
+    if (r.need_category && r.need_category.length) return fillCategories(r.need_category);
     if (!manual) setTimeout(() => { bar.hidden = true; }, 8000);
   } else if (r.error === "sheet") {
     if (manual) { bar.hidden = false; bar.innerHTML = `<span>Our cost, vendor and stock go to your catalog <b>site</b> only, never the Google Sheet. They'll start once your site's Tidy Sheets address is saved here.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`; }
@@ -2404,6 +2440,43 @@ async function syncCatalog(manual) {
     bar.hidden = false;
     bar.innerHTML = `<span class="err">Couldn't update the catalog${r.detail || r.error ? ": " + esc(r.detail || r.error) : ""}.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`;
   }
+}
+// One Keepa lookup (1 token) per catalog product with no category yet; products not on Amazon are remembered so they aren't looked up again.
+let catFilling = false;
+async function fillCategories(upcs) {
+  if (catFilling || !(await loadKey())) return;
+  catFilling = true;
+  const bar = $("#catSync"), say = h => { bar.hidden = false; bar.innerHTML = h; };
+  let done = 0, sent = 0, onAmz = 0;
+  try {
+    for (let i = 0; i < upcs.length; ) {
+      const batch = upcs.slice(i, i + BATCH);
+      say(`<span>Getting Amazon categories from Keepa for your catalog… ${n(done)} of ${n(upcs.length)}</span>`);
+      const codes = batch.map(u => u.length < 12 ? u.padStart(12, "0") : u);
+      const { status, j } = await keepaGet(`https://api.keepa.com/product?key=${encodeURIComponent(keepaKey)}&domain=1&history=0&code=${codes.join(",")}`);
+      if (!j) throw new Error("HTTP " + status);
+      if (!Array.isArray(j.products)) {
+        if (!(status === 429 || (typeof j.tokensLeft === "number" && j.tokensLeft <= 0))) throw new Error((j.error && (j.error.message || j.error.type)) || "HTTP " + status);
+        let wait = Math.max(5000, Math.min(j.refillIn || 60000, 15 * 60000));
+        while (wait > 0) { say(`<span>Out of Keepa tokens. Waiting ${Math.ceil(wait / 1000)}s… ${n(done)} of ${n(upcs.length)} categories done</span>`); await sleep(1000); wait -= 1000; }
+        continue;
+      }
+      const hit = new Map();
+      for (const p of j.products) {
+        const cat = amzCategory(p);
+        if (cat) for (const c of [...(p.upcList || []), ...(p.eanList || [])].map(normUpc)) if (!hit.has(c)) hit.set(c, cat);
+      }
+      if (batch.length === 1 && j.products.length && !hit.size) hit.set(batch[0], amzCategory(j.products[0]));
+      const rows = batch.map(u => ({ upc: u, category: hit.get(u) || "" }));
+      onAmz += rows.filter(x => x.category).length;
+      const res = await api("/api/catalog/categories", { rows });
+      sent += res.updated || 0;
+      done += batch.length; i += BATCH;
+    }
+    say(`<span>Amazon categories found for <b>${n(onAmz)}</b> of ${n(upcs.length)} catalog products and sent to your catalog.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`);
+  } catch (e) {
+    say(`<span class="err">Couldn't get categories from Keepa (${esc(e.message || e.detail || e.code || "error")}). They'll be tried again next upload.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`);
+  } finally { catFilling = false; }
 }
 document.addEventListener("click", e => {
   if (e.target.closest("[data-synchide]")) $("#catSync").hidden = true;
