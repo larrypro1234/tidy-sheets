@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 47
+VERSION = 48
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -1163,7 +1163,7 @@ async function loadCatalog() {
 }
 const catalogReady = loadCatalog();
 function catalogScript() {
-  return `// Tidy Sheets → public catalog (v2). Adds products to the "Master List" sheet and fills in Our cost, Vendor, Vendor stock and Last checked.
+  return `// Tidy Sheets → public catalog (v3). Adds products to the "Master List" sheet. Never writes our cost, vendor or stock (clients can see this sheet).
 const SECRET = "${catalog.secret}";
 const SHEET = "Master List";
 
@@ -1187,32 +1187,8 @@ function doPost(e) {
       const upcs = upcCol && last > 1 ? sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0])).filter(Boolean) : [];
       return out({ ok: true, version: 2, upcs: upcs });
     }
-    if (d.action === "costs") {
-      if (!upcCol || last < 2) return out({ ok: true, updated: 0 });
-      const names = [["OURCOST", "OUR COST"], ["VENDOR", "VENDOR"], ["VENDORSTOCK", "VENDOR STOCK"], ["LASTCHECKED", "LAST CHECKED"]];
-      // Add any missing column after the last header that has text (the sheet may have empty columns on the right).
-      let lastHead = head.reduce((m, h, i) => h ? i + 1 : m, 0);
-      for (const [key, label] of names) if (!col(key)) {
-        lastHead += 1;
-        if (lastHead > sh.getMaxColumns()) sh.insertColumnAfter(sh.getMaxColumns());
-        sh.getRange(1, lastHead).setValue(label).setFontWeight("bold").setHorizontalAlignment("center");
-        width = Math.max(width, lastHead);
-        head = sh.getRange(1, 1, 1, width).getValues()[0].map(h => String(h).replace(/[^A-Za-z]/g, "").toUpperCase());
-      }
-      const upcs = sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0]));
-      const at = {}; upcs.forEach((u, i) => { if (u) (at[u] = at[u] || []).push(i); });
-      const cols = names.map(([key]) => col(key));
-      const data = cols.map(c => sh.getRange(2, c, last - 1, 1).getValues());
-      let updated = 0;
-      for (const r of d.rows || []) for (const i of at[clean(r.upc)] || []) {
-        [Number(r.cost), r.vendor, r.stock === "" ? "" : Number(r.stock), r.checked].forEach((v, k) => { data[k][i][0] = v; });
-        updated++;
-      }
-      cols.forEach((c, k) => sh.getRange(2, c, last - 1, 1).setValues(data[k]));
-      sh.getRange(2, cols[0], last - 1, 1).setNumberFormat("$#,##0.00");
-      sh.getRange(2, cols[2], last - 1, 1).setNumberFormat("#,##0");
-      return out({ ok: true, updated: updated });
-    }
+    // Our cost / vendor / stock never go into this sheet: clients can see it.
+    if (d.action) return out({ ok: false, error: "This sheet doesn't take " + d.action + "." });
     if (upcCol && last > 1) {
       const upcs = sh.getRange(2, upcCol, last - 1, 1).getDisplayValues().map(r => clean(r[0]));
       const i = upcs.indexOf(clean(d.upc));
