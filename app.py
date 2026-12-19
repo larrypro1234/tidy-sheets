@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 46
+VERSION = 47
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -352,6 +352,9 @@ def catalog_sync():
     c = doc_get("settings/catalog") or {}
     if not c.get("url") or not c.get("secret"):
         return {"ok": False, "error": "not_connected"}
+    # Only the catalog site gets our cost / vendor / stock. Never write them into the Google Sheet (the user doesn't want them there).
+    if not re.match(CATALOG_SITE_RE, c["url"]):
+        return {"ok": False, "error": "sheet"}
     with SYNC_LOCK:
         # "key" (not "secret") so a catalog script from before this feature refuses it instead of adding an empty row.
         r = catalog_post(c["url"], {"key": c["secret"], "action": "upcs"})
@@ -2416,6 +2419,8 @@ async function syncCatalog(manual) {
     bar.hidden = false;
     bar.innerHTML = `<span>Catalog updated: our cost, vendor and stock filled in for <b>${n(r.updated)}</b> of ${n(r.catalog)} products.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`;
     if (!manual) setTimeout(() => { bar.hidden = true; }, 8000);
+  } else if (r.error === "sheet") {
+    if (manual) { bar.hidden = false; bar.innerHTML = `<span>Our cost, vendor and stock go to your catalog <b>site</b> only, never the Google Sheet. They'll start once your site's Tidy Sheets address is saved here.</span><button class="btn sm ghost" type="button" data-synchide>OK</button>`; }
   } else if (r.error === "old_script") {
     bar.hidden = false;
     bar.innerHTML = `<span><b>One-time step:</b> to fill in our cost, vendor and stock in your catalog, paste the new catalog script into your Google Sheet.</span><span class="row-gap"><button class="btn sm" type="button" data-syncsetup>Show me how</button><button class="btn sm ghost" type="button" data-synchide>Later</button></span>`;
