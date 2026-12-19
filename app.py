@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = 49
+VERSION = 50
 UPDATE_URL = "https://raw.githubusercontent.com/larrypro1234/tidy-sheets/main/app.py"
 DATA_DIR = Path.home() / "TidySheetsData"
 DB_PATH = DATA_DIR / "tidy.db"
@@ -2359,11 +2359,8 @@ async function loadFile(f) {
   lastWrite = null;
   const db = await dbP;
   await loadVendors();
-  // A company written in the file name wins; otherwise the start of the file name you used for a company before.
-  const named = namedInFile(f.name);
-  const byPrefix = prefix && vendors.find(v => v.prefixes.includes(prefix) || v.key === slug(prefix));
-  const match = named.length === 1 ? named[0] : byPrefix && (!named.length || named.includes(byPrefix)) ? byPrefix : null;
-  vendor = match ? { key: match.key, name: match.name } : (!db ? { key: slug(prefix || "file"), name: prefix || "This file" } : null);
+  // You always pick the company yourself; it's never chosen from the file name.
+  vendor = !db ? { key: slug(prefix || "file"), name: prefix || "This file" } : null;
   await loadBans(); await loadRejects(); await loadAmazon();
   compute(); hist = vendor ? { status: "loading" } : { status: "pick" }; show(); renderVendorBar();
   if (vendor) { await remember(); show(); renderVendorBar(); }
